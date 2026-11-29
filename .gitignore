@@ -35,6 +35,10 @@ cmake-build-*/
 data/
 dataset/
 *.jsonl
+eval/ruler_utils/data/synthetic/json/essay_repo/
+eval/ruler_utils/data/synthetic/json/essay_html/
+eval/ruler_utils/data/synthetic/json/PaulGrahamEssays/
+eval/ruler_utils/data/synthetic/json/*.json
 
 # ==============================================================================
 # Evaluation Results & Runtime Logs

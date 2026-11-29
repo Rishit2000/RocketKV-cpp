@@ -90,6 +90,8 @@ def load_data(config):
 
 
 def scorer(dataset, predictions, answers, all_classes):
+    if not predictions:
+        return None, []
     total_score = 0.
     raw_results = []
     for (prediction, ground_truths) in zip(predictions, answers):
@@ -115,10 +117,17 @@ def eval(pred_dir, model, eval_params):
         if not filename.endswith("jsonl"):
             continue
         predictions, answers, lengths = [], [], []
+        records = []
+        all_classes = None
         dataset = eval_params['dataset']
         with open(f"{path}{filename}", "r", encoding="utf-8") as f:
             for line in f:
                 data = json.loads(line)
+                records.append(data)
+                if data.get('status', 'evaluated') not in {'evaluated', 'truncated'}:
+                    continue
+                if data.get('pred') is None:
+                    raise ValueError('Evaluated sample has no prediction')
                 predictions.append(data["pred"])
                 answers.append(data["answers"])
                 all_classes = data["all_classes"]
@@ -127,6 +136,23 @@ def eval(pred_dir, model, eval_params):
 
         score, raw_results = scorer(dataset, predictions, answers, all_classes)
         scores[dataset2metric[dataset].__name__] = score
+        from pipeline.evaluation_records import summarize
+        accounting = summarize([{**r, 'status': r.get('status', 'evaluated')} for r in records])
+        accounting['context_limit'] = records[0].get('context_limit') if records else None
+        accounting['reference_context_limit'] = 127500
+        accounting['settings_match_reference'] = accounting['context_limit'] == 127500
+        accounting['score'] = score
+        accounting['metric'] = dataset2metric[dataset].__name__
+        with open(os.path.join(pred_dir, 'scoring_accounting.json'), 'w') as handle:
+            json.dump(accounting, handle, indent=2)
+        scored = iter(raw_results)
+        raw_results = []
+        for record in records:
+            result = next(scored) if record.get('status', 'evaluated') in {'evaluated', 'truncated'} else {'answers': None, 'score': None}
+            result.update({key: record.get(key) for key in ('sample_id', 'reason', 'original_prompt_tokens',
+                'evaluated_prompt_tokens', 'truncated', 'context_limit', 'reference_context_limit', 'settings_match_reference')})
+            result['status'] = record.get('status', 'evaluated')
+            raw_results.append(result)
 
     out_path = f"{pred_dir}/pred/{model}/result.json"
     with open(out_path, "w") as f:
