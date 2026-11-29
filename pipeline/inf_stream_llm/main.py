@@ -128,6 +128,7 @@ except Exception:
 from eval.longbench_utils.constants import LONGBENCH_E_DATASET, LONGBENCH_DATASET
 import pipeline.main_utils as main_utils
 from eval_longbech import eval_longbech
+from eval_ruler import eval_ruler
 
 SCBENCH_DATASET = [
 	"scbench_choice_eng",
@@ -173,7 +174,7 @@ elif config['eval_params']['dataset'] in LONGBENCH_DATASET or config['eval_param
 elif config['eval_params']['dataset'] in SCBENCH_DATASET:
     raise NotImplementedError("SCBench is not wired to the C++ runner in RocketKV-cpp yet")
 elif config['eval_params'].get('benchmark') == 'synthetic':
-    raise NotImplementedError("RULER is not wired to the C++ runner in RocketKV-cpp yet")
+    eval_ruler(config)
 elif config['eval_params']['dataset'] == 'retrieval_heads':
     raise NotImplementedError("retrieval_heads is not wired to the C++ runner in RocketKV-cpp yet")
 else:

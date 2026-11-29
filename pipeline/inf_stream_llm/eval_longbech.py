@@ -120,13 +120,17 @@ def eval_longbech(config):
     eval_params = config['eval_params']
     pipeline_params = config['pipeline_params']
     data = longbench_eval.load_data(eval_params)
+    if eval_params.get('num_samples') is not None:
+        count = int(eval_params['num_samples'])
+        data = data.select(range(min(count, len(data)))) if hasattr(data, 'select') else data[:count]
     raw_results = []
 
     logger.info(f'Starting LongBench evaluation via {pipeline_params["method"]}.')
     model, tokenizer = inf_llm.initialize_model_tokenizer(pipeline_config=pipeline_params)
     preds = infllm_utils.get_pred(
                                 model, tokenizer, data,
-                                eval_params, pipeline_params)
+                                eval_params, pipeline_params,
+                                checkpoint_path=os.path.join(config['management']['output_folder_dir'], 'runner_checkpoint.json'))
 
     out_path = os.path.join(config['management']['output_folder_dir'], 'pred')
     out_path = os.path.join(out_path, pipeline_params['method'])

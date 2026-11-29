@@ -121,7 +121,7 @@ from pipeline.runner_backend import strip_bos, run_prompts
 from eval.longbench_utils.eval_long_bench import load_data
 
 
-def get_pred(model, tokenizer, data, device, pipeline_params, eval_params):
+def get_pred(model, tokenizer, data, device, pipeline_params, eval_params, checkpoint_path=None):
     # RocketKV-cpp: same prompt construction as upstream; generation uses the C++ runner.
     prepared = []
     for json_obj in tqdm(data):
@@ -138,7 +138,13 @@ def get_pred(model, tokenizer, data, device, pipeline_params, eval_params):
 
         prepared.append((json_obj, strip_bos(tokenizer, prompt)))
 
-    outputs = run_prompts(model, [prompt for _, prompt in prepared], eval_params['max_new_tokens'], pipeline_params)
+    outputs = run_prompts(
+        model,
+        [prompt for _, prompt in prepared],
+        eval_params['max_new_tokens'],
+        pipeline_params,
+        checkpoint_path=checkpoint_path,
+    )
     preds = []
     for (json_obj, _), output in zip(prepared, outputs):
         pred = post_process(output["generated"], pipeline_params['chat_template'])
@@ -155,7 +161,15 @@ def eval_longbench(config):
 
     model, tokenizer = inference.initialize_model_tokenizer(pipeline_config=config['pipeline_params'])
     model.eval()
-    preds= get_pred(model, tokenizer, data, device, pipeline_params, eval_params)
+    preds = get_pred(
+        model,
+        tokenizer,
+        data,
+        device,
+        pipeline_params,
+        eval_params,
+        checkpoint_path=os.path.join(config['management']['output_folder_dir'], 'runner_checkpoint.json'),
+    )
 
     out_path = os.path.join(config['management']['output_folder_dir'], 'pred')
     out_path = os.path.join(out_path, pipeline_params['method'])

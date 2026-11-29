@@ -108,6 +108,8 @@
 # C++ runner executable in one batch instead of InfLLM GreedySearch.
 
 import math
+import os
+import json
 try:
     from tqdm import tqdm
 except Exception:  # pragma: no cover
@@ -171,7 +173,7 @@ def get_pred(
     model, tokenizer, data,
     eval_params, pipeline_params,
     truncation: str = None, rank: int = None,
-    world_size: int = None, verbose: bool = False
+    world_size: int = None, verbose: bool = False, checkpoint_path=None
 ):
     preds = []
     data = list(data)
@@ -184,7 +186,14 @@ def get_pred(
     evaluating_ruler = eval_params.get("benchmark") == "synthetic"
 
     prepared = []
-    for json_obj in tqdm(data, desc="prepare"):
+    sample_metadata = []
+    interrupted_ids = set()
+    audit_path = os.environ.get('ROCKETKV_INTERRUPTION_AUDIT')
+    if audit_path and os.path.isfile(audit_path):
+        audit = json.load(open(audit_path))
+        if eval_params['dataset'] == audit.get('task', 'narrativeqa'):
+            interrupted_ids = set(audit.get('interrupted_batch_sample_ids', []))
+    for sample_id, json_obj in enumerate(tqdm(data, desc="prepare"), start=1):
         add_special_tokens = True
         if evaluating_longbench:
             prompt = eval_params["instruction"].format(**json_obj)
@@ -198,6 +207,17 @@ def get_pred(
         else:
             prompt = json_obj
 
+        # Count the raw formatted prompt with the runner's single-BOS convention.
+        original_length = len(tokenizer(strip_bos(tokenizer, prompt), truncation=False, add_special_tokens=False).input_ids) + 1
+        sample_metadata.append({
+            'sample_id': sample_id, 'task': eval_params['dataset'],
+            'dataset_sample_id': json_obj.get('_id', json_obj.get('id', sample_id)) if isinstance(json_obj, dict) else sample_id,
+            'original_prompt_tokens': original_length,
+            'original_length_source': 'local_model_tokenizer_with_single_bos',
+            'attempt_history': ([{'status': 'interrupted', 'reason': {'code': 'reporting_restart',
+                'detail': 'An earlier uncheckpointed batch was interrupted to enable per-sample reporting; this sample was retried.'}}]
+                if sample_id in interrupted_ids else []),
+        })
         # Truncation if necessary (same middle-truncation policy as upstream).
         tokenized_prompt = tokenizer(prompt, truncation=False, add_special_tokens=add_special_tokens).input_ids
         if len(tokenized_prompt) > pipeline_params["model_max_len"] and pipeline_params.get("truncation_mode") == "middle":
@@ -211,18 +231,22 @@ def get_pred(
         compress(eval_params, pipeline_params, max_seq_len, eval_params["max_new_tokens"], model)
         prepared.append((json_obj, strip_bos(tokenizer, prompt), tokenized_prompt))
 
-    # RocketKV-cpp change: one runner process for the whole task instead of per-sample HF generate.
+    # Reuse a runner across samples, checkpointing completed batches when requested.
     runner_outputs = run_prompts(
         model,
         [prompt for _, prompt, _ in prepared],
         eval_params["max_new_tokens"],
         pipeline_params,
+        checkpoint_path=checkpoint_path,
+        sample_metadata=sample_metadata,
+        record_failures=evaluating_longbench,
     )
     if len(runner_outputs) != len(prepared):
         raise RuntimeError(f"Runner returned {len(runner_outputs)} results for {len(prepared)} prompts")
 
     for cur, ((json_obj, prompt, tokenized_prompt), output) in enumerate(zip(prepared, runner_outputs), start=1):
-        pred = post_process(output["generated"], pipeline_params["chat_template"], eval_params["dataset"])
+        pred = (post_process(output["generated"], pipeline_params["chat_template"], eval_params["dataset"])
+                if output.get('status') != 'failed' else None)
         if eval_params["dataset"] == "magic_city_number_retrieval" or eval_params["dataset"] == "passkey_retrieval":
             preds.append({"pred": pred})
         elif evaluating_ruler:
@@ -238,11 +262,13 @@ def get_pred(
         else:
             prompt_tokens = int(output.get("metrics", {}).get("prompt_tokens", len(tokenized_prompt)))
             preds.append({
+                **{key: value for key, value in output.items() if key != 'generated'},
                 "pred": pred,
                 "answers": json_obj["answers"],
                 "all_classes": json_obj["all_classes"],
                 "length": json_obj["length"],
-                "token_length": prompt_tokens + eval_params["max_new_tokens"],
+                "token_length": None if output.get('status') == 'failed' else prompt_tokens + eval_params["max_new_tokens"],
+                "metrics": output.get("metrics", {}),
             })
         if verbose:
             print(f"----------{cur}/{total}----------")
