@@ -9,8 +9,8 @@ all: test_rocket runner
 test_rocket: test_rocket.cpp rocket.cpp
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-runner: runner.cpp rocket.cpp
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+runner: runner.cpp rocket.cpp mac_memory.h
+	$(CXX) $(CXXFLAGS) $(filter %.cpp,$^) -o $@ $(LDFLAGS)
 
 test_hsa_graph: test_hsa_graph.cpp rocket.cpp $(LLAMA_DIR)/src/llama-hsa.h
 	$(CXX) $(CXXFLAGS) -I$(LLAMA_DIR)/src $(filter %.cpp,$^) -o $@ $(LDFLAGS)

@@ -1,16 +1,19 @@
 #include "llama.h"
 #include "rocket.h"
+#include "mac_memory.h"
 #include <iostream>
 #include <fstream>
 #include <string>
 #include <vector>
 #include <cstring>
 #include <cstdlib>
+#include <stdexcept>
 #include <nlohmann/json.hpp>
 
 // Captured Q and K activations of the target layer during prefill
 struct PrefillActivations {
     int total_prompt_tokens = 0;
+    int query_tokens = 0;
     int target_layer = -1;
     int q_offset = 0;
     int k_offset = 0;
@@ -64,29 +67,36 @@ static bool eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
     if (!g_acts.enabled) return false;
     if (ask) return true;
 
-    if (n_tokens_ubatch <= 1) {
+    // Stage 1 uses only the final observation-window queries. Keep all keys,
+    // but avoid downloading/storing the unused prefix of Q.
+    int & offset = is_q ? g_acts.q_offset : g_acts.k_offset;
+    const int first_query = g_acts.total_prompt_tokens - g_acts.query_tokens;
+    const int first = is_q ? std::max(0, first_query - offset) : 0;
+    if (first >= n_tokens_ubatch) {
+        offset += n_tokens_ubatch;
         return true;
     }
-
-    int total_tokens = g_acts.total_prompt_tokens;
-    int n_elem = ggml_nelements(t);
+    int total_tokens = is_q ? g_acts.query_tokens : g_acts.total_prompt_tokens;
+    const size_t byte_offset = first * t->nb[2];
+    const size_t byte_count = (n_tokens_ubatch - first) * t->nb[2];
+    int n_elem = (n_tokens_ubatch - first) * n_heads * dim_head;
 
     // Extract raw data from GGML tensor
     const float * src_data = nullptr;
     if (t->type == GGML_TYPE_F32) {
         if (g_acts.raw_buf.size() < (size_t)n_elem) g_acts.raw_buf.resize(n_elem);
-        ggml_backend_tensor_get(t, g_acts.raw_buf.data(), 0, ggml_nbytes(t));
+        ggml_backend_tensor_get(t, g_acts.raw_buf.data(), byte_offset, byte_count);
         src_data = g_acts.raw_buf.data();
     } else if (t->type == GGML_TYPE_F16) {
         if (g_acts.fp16_buf.size() < (size_t)n_elem) g_acts.fp16_buf.resize(n_elem);
         if (g_acts.raw_buf.size() < (size_t)n_elem) g_acts.raw_buf.resize(n_elem);
-        ggml_backend_tensor_get(t, g_acts.fp16_buf.data(), 0, ggml_nbytes(t));
+        ggml_backend_tensor_get(t, g_acts.fp16_buf.data(), byte_offset, byte_count);
         ggml_fp16_to_fp32_row(g_acts.fp16_buf.data(), g_acts.raw_buf.data(), n_elem);
         src_data = g_acts.raw_buf.data();
     } else if (t->type == GGML_TYPE_BF16) {
         if (g_acts.fp16_buf.size() < (size_t)n_elem) g_acts.fp16_buf.resize(n_elem);
         if (g_acts.raw_buf.size() < (size_t)n_elem) g_acts.raw_buf.resize(n_elem);
-        ggml_backend_tensor_get(t, g_acts.fp16_buf.data(), 0, ggml_nbytes(t));
+        ggml_backend_tensor_get(t, g_acts.fp16_buf.data(), byte_offset, byte_count);
         ggml_bf16_to_fp32_row((const ggml_bf16_t *)g_acts.fp16_buf.data(), g_acts.raw_buf.data(), n_elem);
         src_data = g_acts.raw_buf.data();
     } else {
@@ -97,13 +107,11 @@ static bool eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
 
     // Copy into contiguous layout [num_heads, total_prompt_tokens, dim_head]
     auto & dst_buf = is_q ? g_acts.q : g_acts.k;
-    int & offset = is_q ? g_acts.q_offset : g_acts.k_offset;
-
-    for (int tok = 0; tok < n_tokens_ubatch; ++tok) {
-        int target_tok = offset + tok;
+    for (int tok = first; tok < n_tokens_ubatch; ++tok) {
+        int target_tok = offset + tok - (is_q ? first_query : 0);
         if (target_tok >= total_tokens) break;
         for (int h = 0; h < n_heads; ++h) {
-            const float * src = src_data + (tok * n_heads + h) * dim_head;
+            const float * src = src_data + ((tok - first) * n_heads + h) * dim_head;
             float * dst = dst_buf.data() + (h * total_tokens + target_tok) * dim_head;
             std::memcpy(dst, src, dim_head * sizeof(float));
         }
@@ -125,11 +133,14 @@ struct InferenceOutput {
     double evict_ms = 0.0;      // RocketKV Stage 1 eviction latency
     double ms_per_tok = 0.0;    // Pure decode step latency
     double tok_per_sec = 0.0;   // Generation throughput
+    double decode_ms = 0.0;
+    double inference_ms = 0.0;
     int prompt_tokens = 0;      // Prompt length after truncation
     int kept_tokens = 0;        // Surviving prompt tokens
     int decode_tokens = 0;      // Number of generated tokens
     double prompt_kv_mb = 0.0;  // Physical KV cache right after prefill/eviction
     double uncompressed_mb = 0.0; // Uncompressed full KV baseline
+    nlohmann::json memory;
 };
 
 static void run_warmup(llama_context * ctx, const llama_vocab * vocab) {
@@ -138,7 +149,7 @@ static void run_warmup(llama_context * ctx, const llama_vocab * vocab) {
     
     // Warm up prefill Metal kernel
     llama_batch batch_prefill = llama_batch_get_one(&dummy_tokens[0], 1);
-    llama_decode(ctx, batch_prefill);
+    if (llama_decode(ctx, batch_prefill) != 0) throw std::runtime_error("Warmup prefill failed");
     llama_synchronize(ctx);
 
     // Warm up sampler pipeline
@@ -154,7 +165,7 @@ static void run_warmup(llama_context * ctx, const llama_vocab * vocab) {
     batch_decode.seq_id[0][0] = 0;
     batch_decode.logits[0] = true;
     batch_decode.n_tokens = 1;
-    llama_decode(ctx, batch_decode);
+    if (llama_decode(ctx, batch_decode) != 0) throw std::runtime_error("Warmup decode failed");
     llama_synchronize(ctx);
     llama_batch_free(batch_decode);
 
@@ -178,9 +189,16 @@ static InferenceOutput run_inference(
     int context_len_limit,
     float bytes_per_elem,
     bool stream_stdout,
-    bool ignore_eos
+    bool ignore_eos,
+    const std::vector<llama_token> * prompt_ids = nullptr,
+    bool efficiency = false,
+    uint32_t seed = 1234,
+    int top_k = 200,
+    float temperature = 0.8f,
+    bool measure_memory = false
 ) {
     // Strict Isolation: ensure cache and activation buffers are completely clean
+    const int64_t t_start_inference = ggml_time_us();
     llama_memory_t mem = llama_get_memory(ctx);
     llama_memory_seq_rm(mem, -1, -1, -1);
     g_acts.q.clear();
@@ -189,13 +207,20 @@ static InferenceOutput run_inference(
     g_acts.k_offset = 0;
 
     // Tokenize prompt
-    std::vector<llama_token> tokens(prompt.length() + 32);
-    int n_tokens = llama_tokenize(vocab, prompt.c_str(), prompt.length(), tokens.data(), tokens.size(), true, true);
+    std::vector<llama_token> tokens = prompt_ids ? *prompt_ids : std::vector<llama_token>(prompt.length() + 32);
+    int n_tokens = prompt_ids ? (int)tokens.size() : llama_tokenize(vocab, prompt.c_str(), prompt.length(), tokens.data(), tokens.size(), true, true);
     if (n_tokens < 0) {
         tokens.resize(-n_tokens);
         n_tokens = llama_tokenize(vocab, prompt.c_str(), prompt.length(), tokens.data(), tokens.size(), true, true);
     }
     tokens.resize(n_tokens);
+    if (n_tokens <= 0) throw std::runtime_error("Prompt tokenization failed or returned no tokens");
+    for (auto token : tokens) {
+        if (token < 0 || token >= llama_vocab_n_tokens(vocab)) throw std::runtime_error("Invalid prompt token ID");
+    }
+    if (efficiency && (max_tokens < 2 || !ignore_eos)) {
+        throw std::runtime_error("Efficiency mode requires --ignore-eos and at least two generated tokens");
+    }
 
     // Official LongBench middle-truncation convention
     if (context_len_limit > 0 && n_tokens > context_len_limit) {
@@ -206,6 +231,9 @@ static InferenceOutput run_inference(
         truncated.insert(truncated.end(), tokens.end() - half, tokens.end());
         tokens = std::move(truncated);
         n_tokens = (int)tokens.size();
+    }
+    if (max_tokens <= 0 || n_tokens + max_tokens > (int)ctx_params.n_ctx) {
+        throw std::runtime_error("Prompt plus requested generation exceeds allocated context");
     }
 
     // Compute budget parameters
@@ -250,22 +278,26 @@ static InferenceOutput run_inference(
     // --- PREFILL PHASE ---
     g_acts.target_layer = llama_model_n_layer(model) - 1;
     g_acts.total_prompt_tokens = n_tokens;
+    g_acts.query_tokens = std::min(config.window_size, n_tokens);
     g_acts.q_offset = 0;
     g_acts.k_offset = 0;
-    if (enable_rocket) {
-        g_acts.q.assign(config.num_heads * n_tokens * config.dim_head, 0.0f);
+    const bool capture_prefill = enable_rocket && n_tokens > config.prompt_budget;
+    if (capture_prefill) {
+        g_acts.q.assign(config.num_heads * g_acts.query_tokens * config.dim_head, 0.0f);
         g_acts.k.assign(config.num_heads_kv * n_tokens * config.dim_head, 0.0f);
     }
-    g_acts.enabled = enable_rocket;
+    g_acts.enabled = capture_prefill;
 
+    MacMemorySampler prefill_memory(measure_memory);
     int64_t t_start_prefill = ggml_time_us();
     if (llama_decode(ctx, batch) != 0) {
         std::cerr << "Prefill failed\n";
         llama_batch_free(batch);
-        return {};
+        throw std::runtime_error("Prefill failed; refusing to record an empty prediction");
     }
     llama_synchronize(ctx);
     int64_t t_end_prefill = ggml_time_us();
+    auto prefill_peak = prefill_memory.finish();
     llama_batch_free(batch);
     double prefill_ms = (t_end_prefill - t_start_prefill) / 1000.0;
 
@@ -273,13 +305,14 @@ static InferenceOutput run_inference(
     g_acts.enabled = false;
 
     // --- ROCKETKV STAGE 1 EVICTION ---
+    MacMemorySampler eviction_memory(measure_memory);
     int evicted_count = 0;
     double evict_ms = 0.0;
     if (enable_rocket && n_tokens > config.prompt_budget && !g_acts.k.empty()) {
         int64_t t_evict_start = ggml_time_us();
 
         std::vector<int> kept_indices = compute_prefill_eviction(
-            g_acts.q.data(), g_acts.k.data(), n_tokens, n_tokens, config);
+            g_acts.q.data(), g_acts.k.data(), g_acts.query_tokens, n_tokens, config);
 
         std::vector<bool> keep_mask(n_tokens, false);
         for (int idx : kept_indices) {
@@ -315,6 +348,8 @@ static InferenceOutput run_inference(
         evict_ms+=(ggml_time_us()-start)/1000.0;
     }
 
+    auto eviction_peak = eviction_memory.finish();
+
     // Release prefill activation buffers
     g_acts.q.clear();
     g_acts.k.clear();
@@ -322,7 +357,15 @@ static InferenceOutput run_inference(
     double ttft_ms = prefill_ms + evict_ms;
 
     // --- DECODE PHASE ---
-    struct llama_sampler * smpl = llama_sampler_init_greedy();
+    struct llama_sampler * smpl;
+    if (efficiency) {
+        smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(top_k));
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
+        llama_sampler_chain_add(smpl, llama_sampler_init_dist(seed));
+    } else {
+        smpl = llama_sampler_init_greedy();
+    }
     int n_cur = n_tokens;
     int n_decode_steps = 0;
     std::string gen_text = "";
@@ -336,17 +379,21 @@ static InferenceOutput run_inference(
     g_decode_q_tensor = nullptr;
     g_acts.enabled = false;
 
+    llama_synchronize(ctx);
+    MacMemorySampler decode_memory(measure_memory);
     int64_t t_start_decode = ggml_time_us();
 
     while (n_cur < ctx_params.n_ctx && n_decode_steps < max_tokens) {
         if (!ignore_eos && llama_vocab_is_eog(vocab, new_token_id)) break;
 
-        char piece_buf[256];
-        int n_piece = llama_token_to_piece(vocab, new_token_id, piece_buf, sizeof(piece_buf), 0, true);
-        if (n_piece > 0) {
-            gen_text.append(piece_buf, n_piece);
-            if (stream_stdout) {
-                std::cout.write(piece_buf, n_piece);
+        if (!efficiency) {
+            char piece_buf[256];
+            int n_piece = llama_token_to_piece(vocab, new_token_id, piece_buf, sizeof(piece_buf), 0, true);
+            if (n_piece > 0) {
+                gen_text.append(piece_buf, n_piece);
+                if (stream_stdout) {
+                    std::cout.write(piece_buf, n_piece);
+                }
             }
         }
 
@@ -360,7 +407,9 @@ static InferenceOutput run_inference(
         batch_decode.logits[0] = true;
         batch_decode.n_tokens = 1;
 
-        if (llama_decode(ctx, batch_decode) != 0) break;
+        if (llama_decode(ctx, batch_decode) != 0) {
+            throw std::runtime_error("Decode failed; refusing to record a partial prediction");
+        }
         llama_synchronize(ctx);
 
         n_cur++;
@@ -371,6 +420,7 @@ static InferenceOutput run_inference(
     g_decode_q_tensor = nullptr;
 
     int64_t t_end_decode = ggml_time_us();
+    auto decode_peak = decode_memory.finish();
 
     if (stream_stdout) {
         std::cout.flush();
@@ -400,11 +450,14 @@ static InferenceOutput run_inference(
     out.evict_ms = evict_ms;
     out.ms_per_tok = ms_per_tok;
     out.tok_per_sec = tok_per_sec;
+    out.decode_ms = decode_time_ms;
+    out.inference_ms = (t_end_decode - t_start_inference) / 1000.0;
     out.prompt_tokens = n_tokens;
     out.kept_tokens = final_kept;
     out.decode_tokens = n_decode_steps;
     out.prompt_kv_mb = prompt_kv_mb;
     out.uncompressed_mb = uncompressed_mb;
+    if (measure_memory) out.memory = {{"prefill", prefill_peak}, {"eviction", eviction_peak}, {"decode", decode_peak}};
     return out;
 }
 
@@ -428,6 +481,8 @@ static nlohmann::json metrics_to_json(
         {"evict_ms", res.evict_ms},
         {"ms_per_token", res.ms_per_tok},
         {"tokens_per_sec", res.tok_per_sec},
+        {"decode_ms", res.decode_ms},
+        {"inference_ms", res.inference_ms},
         {"prompt_tokens", res.prompt_tokens},
         {"kept_tokens", res.kept_tokens},
         {"decode_tokens", res.decode_tokens},
@@ -435,11 +490,12 @@ static nlohmann::json metrics_to_json(
         {"rocket_enabled", enable_rocket},
         {"token_budget", token_budget},
         {"kv_cache_mb", res.prompt_kv_mb},
-        {"uncompressed_kv_cache_mb", res.uncompressed_mb}
+        {"uncompressed_kv_cache_mb", res.uncompressed_mb},
+        {"memory", res.memory}
     };
 }
 
-int main(int argc, char ** argv) {
+int main(int argc, char ** argv) try {
     // Suppress verbose internal llama/ggml/metal logs unless it's an error
     llama_log_set([](enum ggml_log_level level, const char * text, void * user_data) {
         (void)user_data;
@@ -454,6 +510,9 @@ int main(int argc, char ** argv) {
     int token_budget = 1024;
     bool enable_rocket = true;
     bool ignore_eos = false;
+    bool efficiency = false;
+    bool measure_memory = false;
+    bool auto_context = false;
     int n_ctx_override = 9216;
     int context_len_limit = 0;
     int window_size = 32;
@@ -473,6 +532,9 @@ int main(int argc, char ** argv) {
         std::string arg = argv[i];
         if (arg == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (arg == "--ignore-eos") ignore_eos = true;
+        else if (arg == "--efficiency") efficiency = true;
+        else if (arg == "--measure-memory") measure_memory = true;
+        else if (arg == "--auto-context") auto_context = true;
         else if (arg == "--kv-type" && i + 1 < argc) kv_type_str = argv[++i];
         else if (arg == "--max-tokens" && i + 1 < argc) max_tokens = safe_stoi(argv[++i], max_tokens);
         else if ((arg == "--budget" || arg == "--token-budget") && i + 1 < argc) token_budget = safe_stoi(argv[++i], token_budget);
@@ -513,10 +575,30 @@ int main(int argc, char ** argv) {
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
+    nlohmann::json in_data;
+    if (!batch_file.empty()) {
+        std::ifstream input(batch_file);
+        if (!input) throw std::runtime_error("Could not open batch file: " + batch_file);
+        input >> in_data;
+        if (in_data.empty()) throw std::runtime_error("Batch must contain at least one sample");
+        if (auto_context) {
+            int required = 0;
+            for (const auto & item : in_data) {
+                const std::string prompt = item.value("prompt", std::string());
+                int count = item.contains("prompt_token_ids") ? (int)item.at("prompt_token_ids").size() : llama_tokenize(vocab, prompt.c_str(), prompt.size(), nullptr, 0, true, true);
+                count = std::abs(count);
+                if (context_len_limit > 0 && count > context_len_limit) count = 2 * (context_len_limit / 2);
+                required = std::max(required, count + item.value("max_tokens", max_tokens));
+            }
+            // Keep the configured prompt limit; only reduce unused allocation.
+            n_ctx_override = std::min(n_ctx_override, std::max(256, ((required + 255) / 256) * 256));
+        }
+    }
+
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = n_ctx_override; 
     ctx_params.n_batch = n_ctx_override;
-    ctx_params.n_ubatch = std::min(1024u, (uint32_t)ctx_params.n_batch);
+    ctx_params.n_ubatch = std::min(efficiency ? 4096u : 1024u, (uint32_t)ctx_params.n_batch);
     ctx_params.type_k = kv_type;
     ctx_params.type_v = kv_type;
     ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -555,16 +637,6 @@ int main(int argc, char ** argv) {
     else if (kv_type == GGML_TYPE_F32) bytes_per_elem = 4.0f;
 
     if (!batch_file.empty()) {
-        std::ifstream f(batch_file);
-        if (!f.is_open()) {
-            std::cerr << "Error: Could not open batch file: " << batch_file << "\n";
-            llama_free(ctx);
-            llama_model_free(model);
-            llama_backend_free();
-            return 1;
-        }
-        nlohmann::json in_data;
-        f >> in_data;
         nlohmann::json out_data = nlohmann::json::array();
 
         int total = in_data.size();
@@ -572,13 +644,17 @@ int main(int argc, char ** argv) {
 
         for (int i = 0; i < total; ++i) {
             const auto & item = in_data[i];
-            std::string prompt = item["prompt"];
+            std::string prompt = item.value("prompt", std::string());
+            std::vector<llama_token> prompt_ids;
+            if (item.contains("prompt_token_ids")) prompt_ids = item.at("prompt_token_ids").get<std::vector<llama_token>>();
             int req_max_tokens = item.value("max_tokens", max_tokens);
 
             InferenceOutput res = run_inference(
                 ctx, model, vocab, ctx_params, config, prompt,
                 req_max_tokens, token_budget, enable_rocket, enable_hsa, hsa_skip_layers,
-                context_len_limit, bytes_per_elem, false, ignore_eos
+                context_len_limit, bytes_per_elem, false, ignore_eos,
+                item.contains("prompt_token_ids") ? &prompt_ids : nullptr,
+                efficiency, item.value("seed", 1234u), item.value("top_k", 200), item.value("temperature", 0.8f), measure_memory
             );
 
             nlohmann::json item_out;
@@ -586,6 +662,9 @@ int main(int argc, char ** argv) {
             item_out["generated"] = res.text;
             item_out["metrics"] = metrics_to_json(res, kv_type_str, enable_rocket, token_budget);
             item_out["metrics"]["ignore_eos"] = ignore_eos;
+            item_out["metrics"]["efficiency_mode"] = efficiency;
+            item_out["metrics"]["timed_decode_forwards"] = std::max(0, res.decode_tokens - 1);
+            item_out["metrics"]["allocated_context"] = llama_n_ctx(ctx);
             out_data.push_back(item_out);
 
             std::cerr << "    [" << (i + 1) << "/" << total << "] TTFT: "
@@ -604,4 +683,7 @@ int main(int argc, char ** argv) {
     llama_model_free(model);
     llama_backend_free();
     return 0;
+} catch (const std::exception & error) {
+    std::cerr << "Runner failed: " << error.what() << "\n";
+    return 1;
 }

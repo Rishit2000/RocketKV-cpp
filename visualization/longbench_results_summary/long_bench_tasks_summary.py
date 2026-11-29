@@ -142,7 +142,9 @@ def get_task_results():
                 result = result['eval_results']['processed_results']
                 key = list(result.keys())[0]
                 val = result[key]
-                ind_dataset_result[dataset] = val
+                ind_dataset_result[dataset] = val if val is not None else 'N/A'
+                if val is None:
+                    NA_flag = True
         else:
             ind_dataset_result[dataset] = 'N/A'
             NA_flag = True
@@ -175,6 +177,18 @@ def get_task_results():
                 average_result += ind_dataset_result[dataset]
         results['LB_average_result'] = np.round(average_result / (len(DATASETS) - 1), decimals = 2)
 
+    results['evaluation_accounting'] = {}
+    for dataset in DATASETS:
+        accounting_path = os.path.join(DATA_PATH, dataset, 'scoring_accounting.json')
+        if os.path.isfile(accounting_path):
+            with open(accounting_path) as handle:
+                results['evaluation_accounting'][dataset] = json.load(handle)
+    if results['evaluation_accounting']:
+        accounting = next(iter(results['evaluation_accounting'].values()))
+        results['context_limit'] = accounting['context_limit']
+        results['reference_context_limit'] = 127500
+        results['settings_match_reference'] = accounting['settings_match_reference']
+        results['comparison_label'] = f"Context ceiling {accounting['context_limit']}; reference-results ceiling 127500. Counts and scoring denominators are reported per task."
     # Save result
     output_result_path = os.path.join(DATA_PATH, 'longbench_result_summary.json')
     with open(output_result_path, "w+") as output_file:
