@@ -43,7 +43,6 @@ eval/ruler_utils/data/synthetic/json/*.json
 # ==============================================================================
 # Evaluation Results & Runtime Logs
 # ==============================================================================
-results/
 *.log
 batch_in_*.json
 batch_out_*.json
