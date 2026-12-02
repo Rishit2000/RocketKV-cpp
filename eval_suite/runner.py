@@ -7,6 +7,7 @@ import subprocess
 import json
 import os
 import tempfile
+from collections import deque
 from typing import Tuple, Dict, Any, List
 
 def execute_runner_batch(
@@ -40,8 +41,11 @@ def execute_runner_batch(
             "--model", model_path,
             "--kv-type", kv_type,
             "--rocket", "1" if enable_rocket else "0",
+            "--hsa", "1" if enable_rocket else "0",
+            "--hsa-skip", "0",
             "--n-ctx", str(n_ctx),
             "--context-len", str(context_len),
+            "--auto-context",
             "--batch", in_file,
             "--output", out_file
         ]
@@ -55,18 +59,22 @@ def execute_runner_batch(
 
         process = subprocess.Popen(
             cmd,
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            text=True
+            text=True,
+            env={key: value for key, value in os.environ.items()
+                 if key not in {"ROCKET_HSA", "ROCKET_HSA_SKIP"}}
         )
 
+        errors = deque(maxlen=80)
         for line in process.stderr:
+            errors.append(line)
             print(line, end="", flush=True)
 
         process.wait()
 
         if process.returncode != 0:
-            raise RuntimeError(f"Runner process exited with code {process.returncode}")
+            raise RuntimeError(f"Runner process exited with code {process.returncode}:\n{''.join(errors)}")
 
         with open(out_file, "r", encoding="utf-8") as f:
             batch_results = json.load(f)

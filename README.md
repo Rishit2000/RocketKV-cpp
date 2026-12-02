@@ -6,6 +6,10 @@ High-performance C++ implementation of **RocketKV** integrated with [`llama.cpp`
 
 ## Repository Structure
 
+For the commands that produced `results/longbench`, see
+[Reproduce `results/longbench`](#reproduce-resultslongbench).
+RULER, efficiency, and the 8K LongBench path are in [scripts/README.md](scripts/README.md).
+
 ```
 RocketKV-cpp/
 ├── rocket.h / rocket.cpp       # Core RocketKV eviction algorithms (C++17)
@@ -37,7 +41,7 @@ RocketKV-cpp/
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/Rishit2000/RocketKV-cpp.git
+git clone --recurse-submodules https://github.com/Rishit2000/RocketKV-cpp.git
 cd RocketKV-cpp
 ```
 
@@ -58,19 +62,18 @@ pip install datasets transformers tiktoken numpy
 
 ---
 
-### 3. Clone and Build `llama.cpp`
+### 3. Initialize and Build the `llama.cpp` Fork
 
-RocketKV dynamically links against `llama.cpp` shared libraries. Clone and compile upstream `llama.cpp` with Metal support enabled:
+RocketKV dynamically links against the pinned [`kworathur/llama.cpp`](https://github.com/kworathur/llama.cpp) fork, which contains the HSA graph and CPU/Metal backend support. Initialize the submodule and build its shared libraries from the repository root:
 
 ```bash
-# Clone upstream llama.cpp
-git clone https://github.com/ggerganov/llama.cpp.git
+git submodule update --init --recursive
 
-# Build shared libraries with Metal acceleration
-cd llama.cpp
-cmake -B build -DGGML_METAL=ON -DBUILD_SHARED_LIBS=ON
-cmake --build build --config Release -j
-cd ..
+cmake -S llama.cpp -B llama.cpp/build \
+  -DGGML_METAL=ON -DBUILD_SHARED_LIBS=ON \
+  -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF \
+  -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF
+cmake --build llama.cpp/build --target llama --config Release -j
 ```
 
 ---
@@ -175,6 +178,83 @@ All benchmark parameters are defined in declarative JSON files under `configs/`:
   }
 }
 ```
+
+---
+
+## Reproduce `results/longbench`
+
+The scored LongBench trees in this repository are the full 16-task English run
+for `RedHatAI/Llama-3.2-3B-Instruct-FP8`. The context limit is 127500 tokens
+(`model_max_len` in `config/pipeline_config/longbench/Llama-3.2-3B-Instruct-FP8.json`).
+Do not set `ROCKETKV_CONTEXT_LEN`. An 8K run writes a different directory and is
+not this result set.
+
+Completed outputs:
+
+- `results/longbench/baseline/Llama-3.2-3B-Instruct-FP8/`
+- `results/longbench/rocket/256/Llama-3.2-3B-Instruct-FP8/`
+- `results/longbench/rocket/512/Llama-3.2-3B-Instruct-FP8/`
+- `results/longbench/rocket/1024/Llama-3.2-3B-Instruct-FP8/`
+
+Each directory contains `longbench_result_summary.json`.
+
+This branch records `llama.cpp` as a submodule of
+[`kworathur/llama.cpp`](https://github.com/kworathur/llama.cpp), branch
+`rocketkv-hsa`, at commit `9054fa5018d3927e7852c68ee2fe0d70c147553f`.
+Check out that pin, then build the shared libraries and `./runner` (steps 3 and 4):
+
+```bash
+git submodule update --init --recursive
+```
+
+`git submodule update --init` checks out the commit stored in this branch.
+The cmake and `make runner` commands are in steps 3 and 4.
+
+### Download the model weights
+
+`RedHatAI/Llama-3.2-3B-Instruct-FP8` is a public compressed-tensors FP8 checkpoint.
+Apple Metal has no `F8_E4M3` matmul, so the default conversion writes Q8_0.
+The runner loads that file for this model id.
+
+```bash
+python3.12 -m venv .venv-longbench
+.venv-longbench/bin/python -m pip install -r scripts/longbench/requirements.txt
+.venv-longbench/bin/python -m pip install -r llama.cpp/requirements/requirements-convert_hf_to_gguf.txt
+.venv-longbench/bin/python scripts/dataset_prep/hf_to_gguf.py \
+  --model RedHatAI/Llama-3.2-3B-Instruct-FP8 --check-only
+.venv-longbench/bin/python scripts/dataset_prep/hf_to_gguf.py \
+  --model RedHatAI/Llama-3.2-3B-Instruct-FP8
+```
+
+Weights and tokenizer files are stored in `models/Llama-3.2-3B-Instruct-FP8/`.
+The GGUF used by the evaluation is
+`models/Llama-3.2-3B-Instruct-FP8/Llama-3.2-3B-Instruct-FP8-Q8_0.gguf`.
+`--check-only` verifies access and free disk space and does not download weights.
+The converter refuses to overwrite an existing GGUF.
+
+### Download the LongBench data
+
+The evaluation reads Hugging Face disk copies under `dataset/longbench/`:
+
+```bash
+.venv-longbench/bin/python scripts/dataset_prep/download_longbench.py
+```
+
+### Run the evaluation
+
+Each command runs all 16 English tasks, then writes `longbench_result_summary.json`.
+Run them from the repository root after `make runner`.
+
+```bash
+PYTHON=.venv-longbench/bin/python bash scripts/longbench/llama3.2-3b-instruct-fp8.sh baseline results
+PYTHON=.venv-longbench/bin/python bash scripts/longbench/llama3.2-3b-instruct-fp8.sh rocket results 256
+PYTHON=.venv-longbench/bin/python bash scripts/longbench/llama3.2-3b-instruct-fp8.sh rocket results 512
+PYTHON=.venv-longbench/bin/python bash scripts/longbench/llama3.2-3b-instruct-fp8.sh rocket results 1024
+```
+
+A second run of the same command continues from `runner_checkpoint.json` when the
+model file, runner, prompts, and settings are unchanged. A changed model or runner
+needs a new output directory. The checkpoint check rejects a signature mismatch.
 
 ---
 

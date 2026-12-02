@@ -7,12 +7,14 @@
 *.pt
 *.pth
 *.onnx
+models/
 
 # ==============================================================================
 # Compiled C++ Executables & Object Files
 # ==============================================================================
 runner
 test_rocket
+test_hsa_graph
 *.o
 *.a
 *.so
@@ -25,18 +27,22 @@ cmake-build-*/
 # ==============================================================================
 # Upstream Dependencies
 # ==============================================================================
-llama.cpp/
+# llama.cpp/
 
 # ==============================================================================
 # Benchmark Datasets
 # ==============================================================================
 data/
+dataset/
 *.jsonl
+eval/ruler_utils/data/synthetic/json/essay_repo/
+eval/ruler_utils/data/synthetic/json/essay_html/
+eval/ruler_utils/data/synthetic/json/PaulGrahamEssays/
+eval/ruler_utils/data/synthetic/json/*.json
 
 # ==============================================================================
 # Evaluation Results & Runtime Logs
 # ==============================================================================
-results/
 *.log
 batch_in_*.json
 batch_out_*.json
@@ -53,6 +59,7 @@ dist/
 .pytest_cache/
 .ipynb_checkpoints/
 .venv/
+.venv-longbench/
 venv/
 env/
 
