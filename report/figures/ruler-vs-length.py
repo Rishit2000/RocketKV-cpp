@@ -1,4 +1,4 @@
-"""RULER accuracy versus prompt length with budget 1024, with and without Stage 1 eviction. Each point is the mean over 5 tasks, with 10 samples per task up to 64K and 3 at 128K; the x axis is logarithmic. Without eviction, Stage 2 alone stays close to Full KV up to 32K (mean 78.4 vs 79.5, against 71.9 for Stage 1+2), but at 128K it falls to 35.6, below both Full KV (67.1) and Stage 1+2 (49.8)."""
+"""RULER accuracy versus prompt length with budget 1024, with and without Stage 1 eviction. Each point is the mean over 5 tasks, with 10 samples per task up to 64K and 3 at 128K; the x axis is logarithmic. Without eviction, Stage 2 alone stays close to Full KV up to 32K (mean 78.4 vs 79.5, against 71.9 for RocketKV), but at 128K it falls to 35.6, below both Full KV (67.1) and RocketKV (49.8)."""
 
 import json
 import math
@@ -38,7 +38,7 @@ acc = {run: {n: np.mean(v) for n, v in lengths.items()} for run, lengths in acc.
 
 # name, run, color, line style, marker: ours first, then its ablation, then Full KV
 series = [
-    ("Stage 1+2", "hsa_b1024", colors["ours"], "-", "o"),
+    ("RocketKV", "hsa_b1024", colors["ours"], "-", "o"),
     ("Stage 2 only (no eviction)", "stage2_b1024", colors["series-4"], "-", "D"),
     ("Full KV", "off", colors["series-2"], "--", "^"),
 ]
@@ -66,7 +66,7 @@ margin = 2 ** (rcParams["axes.xmargin"] * math.log2(top / lengths[0]))
 ax.set_xlim(lengths[0] / margin, top * margin)
 ax.set_xlabel("Prompt length (tokens)")
 ax.set_ylabel("RULER accuracy (%)")
-ax.legend()
+ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1), borderaxespad=0.4, ncol=3)
 
 finalize_figure(fig, ax)
 fig.savefig("outputs/ruler-vs-length.pdf")

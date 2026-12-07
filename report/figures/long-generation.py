@@ -1,4 +1,4 @@
-"""Decode latency at each step of a 1024-token generation from a 32K and a 128K prompt (budget 1024). Lines are smoothed with a moving average over 5% of the steps; faint lines show raw values (median over 2 runs at 32K, 1 run at 128K). Full KV slows as the context grows, while both RocketKV variants stay flat; total decode time at 128K falls from 22.5 s to 7.54 s with Stage 1+2 (−66%)."""
+"""Decode latency at each step of a 1024-token generation from a 32K and a 128K prompt (budget 1024). Lines are smoothed with a moving average over 5% of the steps; faint lines show raw values (median over 2 runs at 32K, 1 run at 128K). Full KV slows as the context grows, while RocketKV stays flat; total decode time at 128K falls from 22.5 s to 7.54 s with RocketKV (−66%)."""
 
 import json
 import sys
@@ -20,8 +20,7 @@ for path in [*(BENCH / "latency_long/runs").glob("E*_r*.json"), *(BENCH / "laten
     steps.setdefault((r["config"], r["length"]), []).append(r["metrics"]["decode_step_ms"])
 
 series = [
-    ("Stage 1+2 (Metal)", "E4_hsa_metal", colors["ours"], "-"),
-    ("Stage 1 (Metal)", "E2_s1_metal", colors["series-3"], "-"),
+    ("RocketKV (Metal)", "E4_hsa_metal", colors["ours"], "-"),
     ("Full KV", "E0_full", colors["series-2"], "--"),
 ]
 lengths = [32768, 131072]
@@ -44,7 +43,7 @@ for ax, n in zip(axes, lengths):
     ax.set_title(f"{n // 1024}K prompt")
 axes[0].set_ylabel("Decode latency (ms/token)")
 fig.supxlabel("Decode step")
-axes[1].legend()
+fig.legend(*axes[0].get_legend_handles_labels(), loc="outside upper center", ncols=2, borderaxespad=0)
 
 finalize_figure(fig, axes)
 fig.savefig("outputs/long-generation.pdf")

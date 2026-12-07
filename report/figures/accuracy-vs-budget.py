@@ -1,4 +1,4 @@
-"""RULER accuracy of Stage 1+2 versus token budget at 16K and 32K prompts, averaged over five tasks. Budgets 512 to 2048 use 10 samples per task, 256 and 4096 use 5; the x axis is logarithmic and the dashed line marks Full KV. At 16K a budget of 4096 reaches Full KV (79.5 vs 78.4), while at 32K accuracy stays near 69 for every budget, 7 points below Full KV."""
+"""RULER accuracy of RocketKV versus token budget at 16K and 32K prompts, averaged over five tasks. Budgets 512 to 2048 use 10 samples per task, 256 and 4096 use 5; the x axis is logarithmic and the dashed line marks Full KV. At 16K a budget of 4096 reaches Full KV (79.5 vs 78.4), while at 32K accuracy stays near 69 for every budget, 7 points below Full KV."""
 
 import json
 import math
@@ -31,7 +31,7 @@ assert curves[16384][-1] >= full[16384] and max(curves[32768]) < full[32768] - 5
 fig, axes = plt.subplots(1, 2, figsize=(3.25, 3.25), sharex=True, sharey=True)
 for ax, n in zip(axes, lengths):
     ax.set_xscale("log", base=2)
-    ax.plot(budgets, curves[n], "o-", color=colors["ours"], label="Stage 1+2")
+    ax.plot(budgets, curves[n], "o-", color=colors["ours"], label="RocketKV")
     ax.axhline(full[n], color=colors["reference"], linestyle="--", linewidth=paper.dashed_linewidth, zorder=1,
                label="Full KV")
     ax.set_title(f"{n // 1024}K prompt")
@@ -41,7 +41,7 @@ for ax, n in zip(axes, lengths):
     ax.set_xlim(budgets[0] / margin, budgets[-1] * margin)
 axes[0].set_ylabel("Accuracy (%)")
 fig.supxlabel("Token budget")
-axes[0].legend()
+fig.legend(*axes[0].get_legend_handles_labels(), loc="outside upper center", ncols=2, borderaxespad=0)
 
 finalize_figure(fig, axes)
 fig.savefig("outputs/accuracy-vs-budget.pdf")

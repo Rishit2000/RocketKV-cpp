@@ -1,4 +1,4 @@
-"""Per-token decode latency versus prompt length on Apple M5 Ultra (Llama-3.2-3B, budget 1024). Each point is the median inter-token latency over 6 runs (3 at 64K and 128K); the x axis is logarithmic. Stage 1+2 stays between 7.13 and 7.51 ms from 2K to 128K, while Full KV grows to 21.9 ms, so at 128K Stage 1+2 is 2.91× faster."""
+"""Per-token decode latency versus prompt length on Apple M5 Ultra (Llama-3.2-3B, budget 1024). Each point is the median inter-token latency over 6 runs (3 at 64K and 128K); the x axis is logarithmic. RocketKV stays between 7.13 and 7.51 ms from 2K to 128K, while Full KV grows to 21.9 ms, so at 128K RocketKV is 2.91× faster."""
 
 import json
 import math
@@ -21,8 +21,7 @@ for r in rows:
 
 # name, config, color, line style, marker: ours first, then compared
 series = [
-    ("Stage 1+2 (Metal)", "E4_hsa_metal", colors["ours"], "-", "o"),
-    ("Stage 1 (Metal)", "E2_s1_metal", colors["series-3"], "-", "s"),
+    ("RocketKV (Metal)", "E4_hsa_metal", colors["ours"], "-", "o"),
     ("Full KV", "E0_full", colors["series-2"], "--", "^"),
 ]
 
@@ -48,7 +47,7 @@ margin = 2 ** (rcParams["axes.xmargin"] * math.log2(top / lengths[0]))
 ax.set_xlim(lengths[0] / margin, top * margin)
 ax.set_xlabel("Prompt length (tokens)")
 ax.set_ylabel("Decode latency (ms/token)")
-ax.legend()
+ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1), borderaxespad=0.4, ncol=2)
 
 finalize_figure(fig, ax)
 fig.savefig("outputs/itl-vs-length.pdf")

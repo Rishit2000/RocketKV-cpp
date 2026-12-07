@@ -5,6 +5,7 @@
 \usepackage{microtype}
 \usepackage{graphicx}
 \usepackage{booktabs}
+\usepackage{array}
 \usepackage{amsmath}
 \usepackage{amssymb}
 \usepackage{multirow}
@@ -13,6 +14,7 @@
 \usepackage{tikz}
 \usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
 \usepackage{hyperref}
+\usepackage{rotating}
 
 \newcommand{\theHalgorithm}{\arabic{algorithm}}
 
@@ -53,7 +55,7 @@
 At long contexts, every decode step of a large language model reads the whole KV cache, so per-token latency grows linearly with the context even on a high-bandwidth unified-memory GPU.
 We port RocketKV, a training-free two-stage KV-cache compression method (one-time prefill eviction followed by hybrid sparse attention at every decode step), to \code{llama.cpp} on an Apple M5 Ultra, and run both stages as custom Metal kernels that read the KV cache in place and execute inside GGML's own command buffer.
 With Llama-3.2-3B-Instruct and a 1024-token budget, decode latency stays at 7.1--7.5\,ms/token from 2K to 128K context while Full KV grows from 5.1 to 21.9\,ms/token, a 2.91$\times$ speedup at 128K; the Metal kernels are 33--115$\times$ faster than a CPU reference and produce identical generations.
-The cost is 1.3 points on LongBench and 7.6 points on RULER, almost all of it on multi-key retrieval, and an ablation shows that this loss comes from Stage~1's eviction, while Stage~1 is still needed at 128K to keep Stage~2 both accurate and fast.
+The cost is 1.4 points on LongBench and 7.5 points on RULER, almost all of it on multi-key retrieval, and an ablation shows that this loss comes from Stage~1's eviction, while Stage~1 is still needed at 128K to keep Stage~2 both accurate and fast.
 \end{abstract}
 ]
 
@@ -78,7 +80,7 @@ We answer this question by porting RocketKV to \code{llama.cpp}~\cite{gerganov20
 \begin{itemize}
 \item \textbf{A complete GPU implementation of RocketKV in \code{llama.cpp}.} Both stages run as Metal kernels~\cite{applemetal}. The kernels read GGML's KV cache in place (zero host copies) and Stage~2 encodes its work into GGML's own compute encoder, so it adds no synchronization to the decode step (Sections~\ref{sec:design} and~\ref{sec:impl}).
 \item \textbf{A latency-oriented kernel design for Stage~2.} We show that Stage~2 is bound by the serial latency of its sub-steps rather than by bandwidth, and reduce it from 9 to 2 dispatches per layer with last-arriving-threadgroup merges and a parallel radix select, cutting kernel time by 53\% (Section~\ref{sec:kernelopt}).
-\item \textbf{An end-to-end evaluation of speed and accuracy from 2K to 128K.} Decode latency becomes nearly independent of the context (2.91$\times$ faster than Full KV at 128K), at a cost of 1.3 points on LongBench~\cite{bai2024longbench} and 7.6 points on RULER~\cite{hsieh2024ruler}, with paired bootstrap confidence intervals (Section~\ref{sec:eval}).
+\item \textbf{An end-to-end evaluation of speed and accuracy from 2K to 128K.} Decode latency becomes nearly independent of the context (2.91$\times$ faster than Full KV at 128K), at a cost of 1.4 points on LongBench~\cite{bai2024longbench} and 7.5 points on RULER~\cite{hsieh2024ruler}, with paired bootstrap confidence intervals (Section~\ref{sec:eval}).
 \item \textbf{An ablation that attributes the accuracy loss.} Running Stage~2 without Stage~1 shows that the loss comes from eviction, not from sparse selection, but also that Stage~1 is what keeps Stage~2 accurate and fast at 128K (Section~\ref{sec:ablation}).
 \end{itemize}
 
@@ -157,7 +159,7 @@ The CPU and GPU share physical memory, so a Metal buffer can be read by both wit
 
 A straightforward implementation of Stage~2 does not pay off on this platform.
 Our CPU reference takes 241--824\,ms per token (Table~\ref{tab:itl}), two orders of magnitude slower than Full KV decoding on the GPU, because it moves the selection to a much slower device in the middle of each layer.
-A first Metal version with one kernel per sub-step needs 9 dispatches per layer, each followed by a barrier; with 28 layers this chain costs 5.3\,ms per step at 8K (Table~\ref{tab:opt}), more than the whole Full KV decode step at that length.
+A first Metal version with one kernel per sub-step needs 9 dispatches per layer, each followed by a barrier; with 28 layers this chain costs 5.3\,ms per step at 8K (Table~\ref{tab:opt}), almost as much as the whole Full KV decode step at that length (5.8\,ms).
 Every sub-step works on small tensors (a few thousand chunks, $k = 512$ tokens), so the GPU is idle most of the time and the chain is bound by latency, not bandwidth.
 RocketKV therefore only helps if the selection overhead per layer is reduced to a small constant, which is the goal of our design.
 
@@ -286,34 +288,32 @@ Two patches to the Metal backend (i) return the \code{MTLBuffer} and offset behi
 \subsection{Kernel Optimization}
 \label{sec:kernelopt}
 We optimized the Stage~2 chain by attribution: timing each kernel showed that the chain was bound by the serial latency of its stages, not by memory bandwidth.
-Table~\ref{tab:opt} lists the changes we kept.
-Together they cut kernel time by 53\% and model decode time at 32K from 9.93 to 7.11\,ms/token.
+The main change is kernel merging: the 9 kernels per layer of the first version become two, \code{score} and \code{attend}, which merge their partial results in the last-arriving threadgroup instead of at a kernel boundary (Table~\ref{tab:opt}).
+Together with split-K attention and the radix select inside these kernels (Section~\ref{sec:design}), this cuts kernel time by 53\% and model decode time at 32K from 9.93 to 7.11\,ms/token.
 The changes may reorder reductions, but not the algorithm: per-head softmax, GQA sum, token-weighted top-$k$ and exact attention on the selection only.
 The 50 RULER 8K generations are identical before and after.
 
 \begin{table}[t]
 \centering\small
-\caption{Kept optimizations of the Metal Stage~2 kernels: 28-layer HSA chain at 8K, median of 200 steps.}
+\caption{Time of the Metal Stage~2 kernels before and after kernel merging: 28-layer HSA chain at 8K, median of 200 steps. The merged version also includes split-K attention and the radix select.}
 \label{tab:opt}
 \setlength{\tabcolsep}{3pt}
-\begin{tabular}{lp{5.3cm}r}
+\begin{tabular}{>{\raggedright\arraybackslash}p{6.0cm}r}
 \toprule
-Step & Change & Time (ms) \\
+Version & Time (ms) \\
 \midrule
-F0 & Baseline: 9 kernels per layer, a barrier after each & 5.30 \\
-F1 & Split-K exact attention with online softmax; K/V shared within a GQA group & 4.04 \\
-F5 & 2 kernels per layer (\code{score}, \code{attend}), last-arriving threadgroup merges & 2.73 \\
-F6 & 8-bit radix select with simdgroup prefix sums; parallel loading of merge statistics & \best{2.48} \\
+Baseline: 9 kernels per layer, a barrier after each & 5.30 \\
+Kernel merging: 2 kernels per layer (\code{score}, \code{attend}), last-arriving threadgroup merges & \best{2.48} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \subsection{Correctness}
 The Metal kernels reorder floating-point reductions, so we compare them against the CPU reference end to end.
-On 60 samples each at 2K, 4K and 8K, the CPU and Metal versions of Stage~1 and of Stage~1+2 (E1 vs E2 and E3 vs E4 in Table~\ref{tab:configs}) produce \textbf{100\% identical} generations.
+On 60 RULER samples (4 per task at each of 2K, 4K and 8K), the CPU and Metal versions of Stage~1 and of RocketKV produce \textbf{100\% identical} generations.
 The benchmark runner also checks that every output is finite.
 This check caught one bug: at RULER 2K with budget 2048, when $\lceil k/64\rceil \cdot 60 \ge k$, \code{attend} produced empty blocks and NaN on merge.
-We fixed it and re-ran all experiments; kernel tests should cover split boundaries, not only random shapes.
+We fixed it and re-ran all experiments.
 
 %==============================================================================
 \section{Evaluation}
@@ -328,28 +328,28 @@ We answer three questions: is RocketKV faster on this platform (Section~\ref{sec
 Apple M5 Ultra (64-core GPU, 256\,GB unified memory), macOS 27.2.1; Llama-3.2-3B-Instruct with Q8\_0 weights (28 layers, 24 query and 8 KV heads, head dimension 128); F16 KV cache; all layers offloaded to Metal.
 
 \paragraph{Configurations.}
-Table~\ref{tab:configs} lists the configurations. E0--E4 separate the two stages and the two devices; E5 is the ablation of Section~\ref{sec:ablation}, which runs Stage~2 over the whole prompt without eviction. Unless stated otherwise, $B = 1024$.
+Table~\ref{tab:configs} lists the configurations. The main comparison is Full KV against RocketKV, run on the CPU and on Metal. Two single-stage variants serve as references: \emph{Stage~1 only} keeps only Stage~1's eviction (Section~\ref{sec:limitations}), and \emph{Stage~2 only}, the ablation of Section~\ref{sec:ablation}, runs Stage~2 over the whole prompt without eviction. Unless stated otherwise, $B = 1024$.
 
 \begin{table}[t]
 \centering\small
-\caption{Evaluated configurations. E5 keeps the whole prompt (no eviction).}
+\caption{Evaluated configurations. The two single-stage variants below the line serve as references; Stage~2 only keeps the whole prompt (no eviction). Stage~1 alone on the CPU is used only in the correctness check, since its decode latency matches Stage~1 on Metal within 0.02\,ms.}
 \label{tab:configs}
 \begin{tabular}{lll}
 \toprule
-ID & Stage 1 & Stage 2 \\
+Configuration & Stage 1 & Stage 2 \\
 \midrule
-E0 Full KV & --- & --- \\
-E1 Stage 1 $\cdot$ CPU & CPU & --- \\
-E2 Stage 1 $\cdot$ Metal & Metal & --- \\
-E3 Stage 1+2 $\cdot$ CPU & CPU & CPU reference \\
-E4 Stage 1+2 $\cdot$ Metal & Metal & Metal \\
-E5 Stage 2 only & --- & Metal \\
+Full KV & --- & --- \\
+RocketKV (CPU) & CPU & CPU reference \\
+RocketKV (Metal) & Metal & Metal \\
+\midrule
+Stage 1 only & Metal & --- \\
+Stage 2 only & --- & Metal \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \paragraph{Accuracy.}
-RULER~\cite{hsieh2024ruler}, using the generator from the RocketKV repository: 5 tasks $\times$ 10 samples at each of 2K, 4K, 8K, 16K, 32K and 64K, and 5 tasks $\times$ 3 samples at 128K (E0, E2, E4, E5 only).
+RULER~\cite{hsieh2024ruler}, using the generator from the RocketKV repository: 5 tasks (\code{niah\_single\_2}, \code{niah\_multikey\_2}, \code{vt}, \code{fwe}, \code{qa\_1}) $\times$ 10 samples at each of 2K, 4K, 8K, 16K, 32K and 64K, and 5 tasks $\times$ 3 samples at 128K (Metal configurations only).
 LongBench~\cite{bai2024longbench}: 16 English tasks $\times$ the first 20 samples, middle-truncated to 32K.
 Prompts and scoring follow the official RocketKV code.
 For significance, we pair every configuration with Full KV on the same samples and bootstrap the mean difference~\cite{efron1979bootstrap} (2000 resamples, stratified by task).
@@ -357,7 +357,7 @@ For significance, we pair every configuration with Full KV on the same samples a
 \paragraph{Latency.}
 RULER prompts, 128 generated tokens with EOS ignored, 2 prompts $\times$ 3 repeats per cell, configurations interleaved, one warm-up run.
 At 64K and 128K we use 3 runs per cell and skip the CPU configurations.
-E5 is timed against E4 in a separate interleaved session (1 prompt $\times$ 3 repeats per length).
+Stage~2 only is timed against RocketKV in a separate interleaved session (1 prompt $\times$ 3 repeats per length).
 Appendix~\ref{app:artifact} lists the commits and raw result files.
 
 %------------------------------------------------------------------------------
@@ -367,21 +367,20 @@ Appendix~\ref{app:artifact} lists the commits and raw result files.
 
 \begin{table*}[t]
 \centering\small
-\caption{Median decode latency (ms/token), $B = 1024$, 128 generated tokens. Speedup over Full KV in parentheses. $^\dagger$E5 is timed in a separate session interleaved with E4, in which E4 reproduces the values below within 0.1\,ms.}
+\caption{Median decode latency (ms/token), $B = 1024$, 128 generated tokens. Speedup over Full KV in parentheses. $^\dagger$Stage~2 only is timed in a separate session interleaved with RocketKV (Metal), which reproduces the values below within 0.1\,ms.}
 \label{tab:itl}
 \begin{tabular}{lrrrrrrr}
 \toprule
-Config & \multicolumn{7}{c}{Decode latency (ms/token) at prompt length (tokens)} \\
+Configuration & \multicolumn{7}{c}{Decode latency (ms/token) at prompt length (tokens)} \\
 \cmidrule(l){2-8}
  & 2K & 4K & 8K & 16K & 32K & 64K & 128K \\
 \midrule
-E0 Full KV & 5.11 & 5.33 & 5.82 & 6.70 & 9.09 & 13.29 & 21.89 \\
-E1 Stage 1 $\cdot$ CPU & 5.33 & 5.49 & 5.70 & 5.89 & 6.57 (1.38$\times$) & --- & --- \\
-E2 Stage 1 $\cdot$ Metal & 5.33 & 5.48 & 5.69 (1.02$\times$) & 5.88 (1.14$\times$) & 6.55 (1.39$\times$) & 6.90 (1.93$\times$) & 6.96 (\best{3.15$\times$}) \\
-E3 Stage 1+2 $\cdot$ CPU & 241 & 390 & 529 & 687 & 824 & --- & --- \\
-E4 Stage 1+2 $\cdot$ Metal & 7.19 & 7.32 & 7.13 & 7.36 & 7.16 (1.27$\times$) & 7.44 (1.79$\times$) & 7.51 (\best{2.91$\times$}) \\
+Full KV & 5.11 & 5.33 & 5.82 & 6.70 & 9.09 & 13.29 & 21.89 \\
+RocketKV (CPU) & 241 & 390 & 529 & 687 & 824 & --- & --- \\
+RocketKV (Metal) & 7.19 & 7.32 & 7.13 & 7.36 & 7.16 (1.27$\times$) & 7.44 (1.79$\times$) & 7.51 (\best{2.91$\times$}) \\
 \midrule
-E5 Stage 2 only$^\dagger$ & 7.04 & 7.09 & 7.32 & 7.38 & 7.97 (1.14$\times$) & 9.81 (1.35$\times$) & 11.98 (1.83$\times$) \\
+Stage 1 only & 5.33 & 5.48 & 5.69 (1.02$\times$) & 5.88 (1.14$\times$) & 6.55 (1.39$\times$) & 6.90 (1.93$\times$) & 6.96 (3.15$\times$) \\
+Stage 2 only$^\dagger$ & 7.04 & 7.09 & 7.32 & 7.38 & 7.97 (1.14$\times$) & 9.81 (1.35$\times$) & 11.98 (1.83$\times$) \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -389,45 +388,40 @@ E5 Stage 2 only$^\dagger$ & 7.04 & 7.09 & 7.32 & 7.38 & 7.97 (1.14$\times$) & 9.
 \begin{figure}[t]
 \centering
 \includegraphics{figures/outputs/itl-vs-length.pdf}
-\caption{\textbf{Per-token decode latency versus prompt length} ($B = 1024$). Each point is the median over 6 runs (3 at 64K and 128K); the x axis is logarithmic. Stage~1+2 stays between 7.13 and 7.51\,ms from 2K to 128K, while Full KV grows to 21.9\,ms.}
+\caption{\textbf{Per-token decode latency versus prompt length} ($B = 1024$). Each point is the median over 6 runs (3 at 64K and 128K); the x axis is logarithmic. RocketKV stays between 7.13 and 7.51\,ms from 2K to 128K, while Full KV grows to 21.9\,ms.}
 \label{fig:itl}
 \end{figure}
 
 \paragraph{Decode latency.}
 Table~\ref{tab:itl} and Figure~\ref{fig:itl} show the median inter-token latency.
 Full KV grows linearly with the context, because every step reads the whole KV cache.
-Stage~1+2 (E4) is nearly constant, because each step attends to a fixed number of selected tokens.
-Stage~1 alone (E2) sits in between: its retained set grows slowly with the prompt (5643, 6250 and 6345 tokens at 32K, 64K and 128K, following Equation~\ref{eq:capacity}).
-E2 is faster than Full KV from 8K on, and E4 from 32K on; at 128K the speedups are 3.15$\times$ and 2.91$\times$.
+RocketKV is nearly constant, because each step attends to a fixed number of selected tokens.
+RocketKV is faster than Full KV from 32K on, and the speedup grows with the context to 2.91$\times$ at 128K.
 
 \paragraph{Why the gain starts at 32K.}
 Every decode step reads all $\sim$3.4\,GB of weights.
 At short contexts this dominates and the KV cache is small, so there is little to save, while Stage~2 adds a fixed per-step cost.
-KV reads match the weight reads at $\sim$32K (Equation~\ref{eq:kvbytes}), which is where Stage~1+2 overtakes Full KV.
-
-\paragraph{Stage 1 alone vs Stage 1+2.}
-Up to 128K, E2 stays about 0.5\,ms faster than E4: attending to $\sim$6K retained tokens still costs less than Stage~2's fixed per-step selection overhead ($\sim$1.4\,ms).
-At this budget, Stage~2's value is therefore not raw speed but that its attention cost does not depend on the context length.
+KV reads match the weight reads at $\sim$32K (Equation~\ref{eq:kvbytes}), which is where RocketKV overtakes Full KV.
 
 \paragraph{Metal vs CPU.}
-Stage~1 runs once, so its device hardly affects decode (E1 $\approx$ E2).
-Stage~2 runs in every layer at every step: on the CPU (E3) it takes 241--824\,ms/token, 33--115$\times$ slower than on Metal (E4).
+Stage~1 runs once per prompt, so its device hardly affects decode.
+Stage~2 runs in every layer at every step: on the CPU it takes 241--824\,ms/token, 33--115$\times$ slower than on Metal.
 Without the Metal kernels Stage~2 would not be usable.
 
 \paragraph{Time to first token.}
 TTFT is dominated by prefill (156\,ms at 2K, 8.9\,s at 32K, 109\,s at 128K), which RocketKV does not change.
-Stage~1 eviction takes 19--470\,ms on the CPU but 0.5--8.1\,ms on Metal (37--65$\times$ faster, $<$0.1\% of TTFT), so E2 and E4 are within 1\% of Full KV TTFT.
+Stage~1 eviction takes 19--470\,ms on the CPU but 0.5--8.1\,ms on Metal (37--65$\times$ faster, $<$0.1\% of TTFT), so RocketKV is within 1\% of Full KV TTFT.
 
 \begin{figure}[t]
 \centering
 \includegraphics{figures/outputs/long-generation.pdf}
-\caption{\textbf{Decode latency at each step of a 1024-token generation from a 32K and a 128K prompt} ($B = 1024$). Lines are smoothed with a moving average over 5\% of the steps; faint lines show raw values (median over 2 runs at 32K, 1 run at 128K). Full KV slows as the context grows, while both RocketKV variants stay flat.}
+\caption{\textbf{Decode latency at each step of a 1024-token generation from a 32K and a 128K prompt} ($B = 1024$). Lines are smoothed with a moving average over 5\% of the steps; faint lines show raw values (median over 2 runs at 32K, 1 run at 128K). Full KV slows as the context grows, while RocketKV stays flat.}
 \label{fig:long}
 \end{figure}
 
 \paragraph{Long generation.}
 Because prefill dominates, with 128 output tokens the end-to-end time of all Metal configurations is within $\pm$4\% of Full KV.
-Longer outputs expose the decode savings (Figure~\ref{fig:long}): for 1024 tokens from a 32K prompt, total decode time is 9.40\,s (Full KV), 6.61\,s (E2, $-30\%$) and 7.41\,s (E4, $-21\%$); from a 128K prompt it is 22.46\,s, 7.05\,s ($-69\%$) and 7.54\,s ($-66\%$).
+Longer outputs expose the decode savings (Figure~\ref{fig:long}): for 1024 tokens from a 32K prompt, total decode time is 9.40\,s with Full KV and 7.41\,s with RocketKV ($-21\%$); from a 128K prompt it is 22.46\,s and 7.54\,s ($-66\%$).
 
 \paragraph{Memory.}
 Stage~1 shrinks the logical F16 KV cache from 878 to 389\,MB at 8K (2.3$\times$), from 3519 to 617\,MB at 32K (5.7$\times$) and from 14259 to 694\,MB at 128K (20.5$\times$).
@@ -440,59 +434,60 @@ Peak RSS does not drop, because \code{llama.cpp} pre-allocates the KV buffer for
 
 \begin{table*}[t]
 \centering\small
-\caption{LongBench accuracy (\%), 16 tasks $\times$ 20 samples, 32K truncation, $B = 1024$.}
+\caption{LongBench accuracy (\%), 16 tasks $\times$ 20 samples, 32K truncation, $B = 1024$. Stage~1 only is a reference, discussed in Section~\ref{sec:limitations}.}
 \label{tab:longbench}
 \begin{tabular}{lrrrrrrr}
 \toprule
-Config & \multicolumn{7}{c}{LongBench accuracy (\%) by task category} \\
+Configuration & \multicolumn{7}{c}{LongBench accuracy (\%) by task category} \\
 \cmidrule(l){2-8}
  & Single-doc QA & Multi-doc QA & Summ. & Few-shot & Synthetic & Code & Mean \\
 \midrule
-E0 Full KV & 42.9 & 33.7 & 27.6 & 69.9 & 45.0 & 53.5 & \best{44.9} \\
-E2 Stage 1 & 43.0 & 35.0 & 25.3 & 70.0 & 40.0 & 52.6 & 44.1 ($-0.8$) \\
-E4 Stage 1+2 & 40.9 & 35.0 & 25.9 & 68.7 & 40.0 & 52.9 & 43.6 ($-1.3$) \\
+Full KV & 42.9 & 33.7 & 27.6 & 69.9 & 45.0 & 53.5 & \best{44.9} \\
+RocketKV & 40.9 & 35.0 & 25.9 & 68.7 & 40.0 & 52.9 & 43.6 ($-1.4$) \\
+\midrule
+Stage 1 only & 43.0 & 35.0 & 25.3 & 70.0 & 40.0 & 52.6 & 44.1 ($-0.9$) \\
 \bottomrule
 \end{tabular}
 \end{table*}
 
 \begin{table*}[t]
 \centering\small
-\caption{RULER accuracy (\%), mean of 5 tasks $\times$ 10 samples per length. Multi-key: \code{niah\_multikey\_2}, averaged over 2K--32K. $\Delta$: points vs Full KV on the same samples, with 95\% paired bootstrap CI. E5 (no eviction) is discussed in Section~\ref{sec:ablation}.}
+\caption{RULER accuracy (\%), mean of 5 tasks $\times$ 10 samples per length. Multi-key: \code{niah\_multikey\_2}, averaged over 2K--32K. $\Delta$: points vs Full KV on the same samples, with 95\% paired bootstrap CI. Stage~1 only is a reference, discussed in Section~\ref{sec:limitations}; Stage~2 only (no eviction) is discussed in Section~\ref{sec:ablation}.}
 \label{tab:ruler}
 \begin{tabular}{lrrrrrrrrl}
 \toprule
-Config & $B$ & \multicolumn{6}{c}{RULER accuracy (\%) at prompt length (tokens)} & Multi-key & $\Delta$ vs Full KV \\
+Configuration & $B$ & \multicolumn{6}{c}{RULER accuracy (\%) at prompt length (tokens)} & Multi-key & $\Delta$ vs Full KV \\
 \cmidrule(lr){3-8}
  & & 2K & 4K & 8K & 16K & 32K & Mean & (\%) & (points) [95\% CI] \\
 \midrule
-E0 Full KV & --- & 81.5 & 82.7 & 78.7 & 78.4 & 76.3 & \best{79.5} & 96.0 & --- \\
-E2 Stage 1 & 1024 & 75.5 & 80.3 & 69.9 & 69.2 & 67.1 & 72.4 & 62.0 & $-7.1$ [$-9.7$, $-4.5$] \\
-E4 Stage 1+2 & 512 & 73.7 & 80.4 & 68.4 & 68.3 & 68.3 & 71.8 & 58.0 & $-7.7$ [$-10.6$, $-4.5$] \\
-E4 Stage 1+2 & 1024 & 75.1 & 78.0 & 69.9 & 67.6 & 69.2 & 71.9 & 62.0 & $-7.5$ [$-10.4$, $-4.5$] \\
-E4 Stage 1+2 & 2048 & 81.5 & 81.9 & 73.5 & 70.1 & 69.6 & 75.3 & 80.0 & $-4.2$ [$-6.6$, $-1.8$] \\
+Full KV & --- & 81.5 & 82.7 & 78.7 & 78.4 & 76.3 & \best{79.5} & 96.0 & --- \\
+RocketKV & 512 & 73.7 & 80.4 & 68.4 & 68.3 & 68.3 & 71.8 & 58.0 & $-7.7$ [$-10.6$, $-4.5$] \\
+RocketKV & 1024 & 75.1 & 78.0 & 69.9 & 67.6 & 69.2 & 71.9 & 62.0 & $-7.5$ [$-10.4$, $-4.5$] \\
+RocketKV & 2048 & 81.5 & 81.9 & 73.5 & 70.1 & 69.6 & 75.3 & 80.0 & $-4.2$ [$-6.6$, $-1.8$] \\
 \midrule
-E5 Stage 2 only & 1024 & 81.5 & 80.4 & 75.2 & 77.9 & 76.9 & 78.4 & \best{98.0} & $-1.1$ [$-2.9$, $+0.8$] \\
+Stage 1 only & 1024 & 75.5 & 80.3 & 69.9 & 69.2 & 67.1 & 72.4 & 62.0 & $-7.1$ [$-9.7$, $-4.5$] \\
+Stage 2 only & 1024 & 81.5 & 80.4 & 75.2 & 77.9 & 76.9 & 78.4 & \best{98.0} & $-1.1$ [$-2.9$, $+0.8$] \\
 \bottomrule
 \end{tabular}
 \end{table*}
 
 \paragraph{Overall.}
-On the more realistic LongBench (Table~\ref{tab:longbench}), a 1024-token budget over 32K inputs costs 1.3 points on average.
-Multi-document QA even improves slightly; the losses are in summarization, which needs the whole document, and in the synthetic retrieval tasks.
-The synthetic RULER benchmark is harder: Stage~1+2 loses 7.6 points (Table~\ref{tab:ruler}, 71.9 vs 79.5).
-On both benchmarks Stage~1 alone (E2) loses almost as much as Stage~1+2 (E4), which already suggests that the loss comes with eviction; Section~\ref{sec:ablation} tests this directly.
+On the more realistic LongBench (Table~\ref{tab:longbench}), a 1024-token budget over 32K inputs costs 1.4 points on average.
+Multi-document QA even improves slightly; the losses are in single-document QA ($-2.0$), summarization ($-1.7$), which needs the whole document, and the synthetic retrieval tasks ($-5.0$).
+The synthetic RULER benchmark is harder: RocketKV loses 7.5 points (Table~\ref{tab:ruler}, 71.9 vs 79.5).
+Section~\ref{sec:ablation} traces this loss to Stage~1's eviction.
 
 \begin{figure*}[t]
 \centering
 \includegraphics{figures/outputs/ruler-per-task.pdf}
-\caption{\textbf{RULER accuracy per task with $B = 1024$, averaged over prompt lengths 2K to 32K} (10 samples per task and length). Stage~1+2 matches Full KV within a few points on four of the five tasks; the loss is concentrated in \code{niah\_multikey\_2}, which drops from 96.0 to 62.0, and Stage~1 alone loses the same amount there.}
+\caption{\textbf{RULER accuracy per task with $B = 1024$, averaged over prompt lengths 2K to 32K} (10 samples per task and length). RocketKV is within 6.4 points of Full KV on four of the five tasks; the loss is concentrated in \code{niah\_multikey\_2}, which drops from 96.0 to 62.0.}
 \label{fig:per-task}
 \end{figure*}
 
 \paragraph{Where the loss is.}
-The RULER loss is concentrated in one task (Figure~\ref{fig:per-task}): in \code{niah\_multikey\_2}, Stage~1+2 drops from 96.0 to 62.0.
+The RULER loss is concentrated in one task (Figure~\ref{fig:per-task}): in \code{niah\_multikey\_2}, RocketKV drops from 96.0 to 62.0.
 There the queried key is not more salient than the distractor keys when prefill ends, so Stage~1 can evict it.
-Without the multi-key task, every configuration is within $\pm$1.2 points of Full KV and every 95\% confidence interval contains 0 (Table~\ref{tab:sig}).
+Without the multi-key task, RocketKV is within 1.2 points of Full KV at every budget and every 95\% confidence interval contains 0 (Table~\ref{tab:sig}).
 
 \begin{table*}[t]
 \centering\small
@@ -500,16 +495,13 @@ Without the multi-key task, every configuration is within $\pm$1.2 points of Ful
 \label{tab:sig}
 \begin{tabular}{llllll}
 \toprule
-Config & $B$ & \multicolumn{4}{c}{Accuracy difference to Full KV (points) [95\% CI]} \\
+Configuration & $B$ & \multicolumn{4}{c}{Accuracy difference to Full KV (points) [95\% CI]} \\
 \cmidrule(l){3-6}
  & & RULER all & RULER w/o multi-key & RULER multi-key & LongBench \\
 \midrule
-E2 Stage 1 & 512 & $-8.4$ [$-11.2$, $-5.7$] & $-1.0$ [$-2.3$, $+0.2$] & $-38$ [$-50$, $-26$] & --- \\
-E2 Stage 1 & 1024 & $-7.1$ [$-9.7$, $-4.5$] & $-0.4$ [$-1.4$, $+0.7$] & $-34$ [$-46$, $-22$] & $-0.9$ [$-2.2$, $+0.2$] \\
-E2 Stage 1 & 2048 & $-3.7$ [$-5.8$, $-1.8$] & $-0.6$ [$-1.6$, $+0.3$] & $-16$ [$-26$, $-8$] & --- \\
-E4 Stage 1+2 & 512 & $-7.7$ [$-10.6$, $-4.5$] & $-0.1$ [$-2.4$, $+2.3$] & $-38$ [$-50$, $-26$] & --- \\
-E4 Stage 1+2 & 1024 & $-7.5$ [$-10.4$, $-4.5$] & $-0.9$ [$-3.0$, $+1.2$] & $-34$ [$-46$, $-22$] & $-1.4$ [$-2.9$, $-0.1$] \\
-E4 Stage 1+2 & 2048 & $-4.2$ [$-6.6$, $-1.8$] & $-1.2$ [$-3.1$, $+0.6$] & $-16$ [$-26$, $-8$] & --- \\
+RocketKV & 512 & $-7.7$ [$-10.6$, $-4.5$] & $-0.1$ [$-2.4$, $+2.3$] & $-38$ [$-50$, $-26$] & --- \\
+RocketKV & 1024 & $-7.5$ [$-10.4$, $-4.5$] & $-0.9$ [$-3.0$, $+1.2$] & $-34$ [$-46$, $-22$] & $-1.4$ [$-2.9$, $-0.1$] \\
+RocketKV & 2048 & $-4.2$ [$-6.6$, $-1.8$] & $-1.2$ [$-3.1$, $+0.6$] & $-16$ [$-26$, $-8$] & --- \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -521,30 +513,31 @@ Figure~\ref{fig:budget} sweeps the budget further: at 16K, a budget of 4096 reco
 \begin{figure}[t]
 \centering
 \includegraphics{figures/outputs/accuracy-vs-budget.pdf}
-\caption{\textbf{RULER accuracy of Stage~1+2 versus token budget at 16K and 32K prompts}, averaged over five tasks. Budgets 512 to 2048 use 10 samples per task, 256 and 4096 use 5; the x axis is logarithmic and the dashed line marks Full KV. At 16K a budget of 4096 reaches Full KV, while at 32K accuracy stays near 69.}
+\caption{\textbf{RULER accuracy of RocketKV versus token budget at 16K and 32K prompts}, averaged over five tasks. Budgets 512 to 2048 use 10 samples per task, 256 and 4096 use 5; the x axis is logarithmic and the dashed line marks Full KV. At 16K a budget of 4096 reaches Full KV, while at 32K accuracy stays near 69.}
 \label{fig:budget}
 \end{figure}
 
 \paragraph{64K and 128K.}
 At 64K we use 10 samples per task, at 128K only 3 (one sample moves a task score by 10 and 33 points, respectively).
-At 64K, Stage~1 and Stage~1+2 lose 11 and 13 points, and both losses are significant (Table~\ref{tab:long}).
-As at shorter lengths, most of the loss is multi-key retrieval (70 to 30); without \code{niah\_multikey\_2} the losses shrink to 4 and 6 points and their intervals contain 0.
-At 128K they lose 12 and 17 points; with 3 samples only the Stage~1+2 loss is significant.
+At 64K, RocketKV loses 13 points, and the loss is significant (Table~\ref{tab:long}).
+As at shorter lengths, most of the loss is multi-key retrieval (70 to 30); without \code{niah\_multikey\_2} the loss shrinks to 6 points and its interval contains 0.
+At 128K it loses 17 points, which is significant even with 3 samples.
 
 \begin{table*}[t]
 \centering\small
-\caption{RULER accuracy (\%) at 64K and 128K, $B = 1024$, 5 tasks $\times$ 10 samples at 64K and $\times$ 3 at 128K. $\Delta$: points vs Full KV with 95\% paired bootstrap CI, at 64K and as the mean over both lengths. E5 is discussed in Section~\ref{sec:ablation}.}
+\caption{RULER accuracy (\%) at 64K and 128K, $B = 1024$, 5 tasks $\times$ 10 samples at 64K and $\times$ 3 at 128K. $\Delta$: points vs Full KV with 95\% paired bootstrap CI, at 64K and as the mean over both lengths. Stage~1 only is a reference (Section~\ref{sec:limitations}); Stage~2 only is discussed in Section~\ref{sec:ablation}.}
 \label{tab:long}
 \begin{tabular}{lrrrll}
 \toprule
-Config & \multicolumn{3}{c}{RULER accuracy (\%)} & \multicolumn{2}{c}{$\Delta$ vs Full KV (points) [95\% CI]} \\
+Configuration & \multicolumn{3}{c}{RULER accuracy (\%)} & \multicolumn{2}{c}{$\Delta$ vs Full KV (points) [95\% CI]} \\
 \cmidrule(lr){2-4}\cmidrule(lr){5-6}
  & 64K & 128K & Mean & 64K & Mean \\
 \midrule
-E0 Full KV & 68.9 & \best{67.1} & \best{68.0} & --- & --- \\
-E2 Stage 1 & 58.0 & 54.7 & 56.3 & $-10.9$ [$-21.2$, $-1.3$] & $-11.7$ [$-21.2$, $-2.8$] \\
-E4 Stage 1+2 & 56.3 & 49.8 & 53.0 & $-12.7$ [$-23.5$, $-2.1$] & $-15.0$ [$-24.4$, $-5.5$] \\
-E5 Stage 2 only & \best{70.0} & 35.6 & 52.8 & $+1.1$ [$-7.7$, $+10.9$] & $-15.2$ [$-25.8$, $-5.4$] \\
+Full KV & 68.9 & \best{67.1} & \best{68.0} & --- & --- \\
+RocketKV & 56.3 & 49.8 & 53.0 & $-12.7$ [$-23.5$, $-2.1$] & $-15.0$ [$-24.4$, $-5.5$] \\
+\midrule
+Stage 1 only & 58.0 & 54.7 & 56.3 & $-10.9$ [$-21.2$, $-1.3$] & $-11.7$ [$-21.2$, $-2.8$] \\
+Stage 2 only & \best{70.0} & 35.6 & 52.8 & $+1.1$ [$-7.7$, $+10.9$] & $-15.2$ [$-25.8$, $-5.4$] \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -554,34 +547,34 @@ E5 Stage 2 only & \best{70.0} & 35.6 & 52.8 & $+1.1$ [$-7.7$, $+10.9$] & $-15.2$
 \label{sec:ablation}
 %------------------------------------------------------------------------------
 
-E5 removes Stage~1: it keeps the whole prompt and lets Stage~2 select from all of it.
-Its chunk size and number of query dimensions follow from Equation~\ref{eq:hsaparams} with $C = n$ (at 32K: $s = 6$, $r = 24$, against $s = 3$, $r = 68$ for E4, which selects from the $\sim$5.7K tokens Stage~1 retains; at 128K: $s = 12$, $r = 12$).
+The Stage~2 only configuration removes Stage~1: it keeps the whole prompt and lets Stage~2 select from all of it.
+Its chunk size and number of query dimensions follow from Equation~\ref{eq:hsaparams} with $C = n$ (at 32K: $s = 6$, $r = 24$, against $s = 3$, $r = 68$ for RocketKV, which selects from the 5643 tokens Stage~1 retains; at 128K: $s = 12$, $r = 12$).
 
 
 \paragraph{Up to 32K, eviction causes the accuracy loss.}
-Without eviction, E5 recovers almost all of the accuracy (Table~\ref{tab:ruler}): its mean is 1.1 points below Full KV with a confidence interval that contains 0, and multi-key retrieval returns from 62 to 98.
+Without eviction, Stage~2 alone recovers almost all of the accuracy (Table~\ref{tab:ruler}): its mean is 1.1 points below Full KV with a confidence interval that contains 0, and multi-key accuracy rises from 62 to 98.
 The RULER loss of Section~\ref{sec:accuracy} is therefore caused by Stage~1's permanent eviction, not by Stage~2's sparse selection.
 
 \begin{figure}[t]
 \centering
 \includegraphics{figures/outputs/ruler-vs-length.pdf}
-\caption{\textbf{RULER accuracy versus prompt length with $B = 1024$, with and without Stage~1 eviction.} Each point is the mean over 5 tasks, with 10 samples per task up to 64K and 3 at 128K; the x axis is logarithmic. Without eviction, Stage~2 alone stays close to Full KV up to 64K, but at 128K it falls to 35.6, below both Full KV (67.1) and Stage~1+2 (49.8).}
+\caption{\textbf{RULER accuracy versus prompt length with $B = 1024$, with and without Stage~1 eviction.} Each point is the mean over 5 tasks, with 10 samples per task up to 64K and 3 at 128K; the x axis is logarithmic. Without eviction, Stage~2 alone stays close to Full KV up to 64K, but at 128K it falls to 35.6, below both Full KV (67.1) and RocketKV (49.8).}
 \label{fig:ruler-length}
 \end{figure}
 
 \paragraph{At 128K, Stage 2 alone breaks down.}
-E5 is the best configuration at 64K (70.0 against 68.9 for Full KV, Table~\ref{tab:long}), but drops to 35.6 at 128K ($-31.6$ points, [$-51.6$, $-14.7$]).
-At a compression ratio of 128, its chunks are 12 tokens long and it estimates scores from only 12 of 128 dimensions, too coarse to find the needle tokens (\code{fwe} 11 vs 56, \code{niah\_single\_2} 67 vs 100).
+Stage~2 alone is the best configuration at 64K (70.0 against 68.9 for Full KV, Table~\ref{tab:long}), but drops to 35.6 at 128K ($-31.6$ points, [$-51.6$, $-14.7$]).
+At a compression ratio of 128, its chunks are 12 tokens long and it estimates scores from only 12 of 128 dimensions, too coarse to find the needle tokens (at 128K, \code{fwe} 11 and \code{niah\_single\_2} 67, against 56 and 100 for RocketKV).
 Figure~\ref{fig:ruler-length} puts both experiments together: removing eviction helps up to 64K, while at 128K Stage~1 is needed to keep Stage~2's compression ratio moderate.
 
 \paragraph{Stage 1 also keeps decode time flat.}
-Without eviction, E5's per-step cost grows with the context, because its \code{score} kernel reads the summaries of every chunk of the whole prompt (Table~\ref{tab:itl}): 7.04\,ms at 2K but 11.98\,ms at 128K, against 7.50\,ms for E4 in the same session.
-E5 is still 1.83$\times$ faster than Full KV at 128K, since it reads only chunk summaries and the selected tokens rather than the full cache, but it keeps the full KV cache in memory (14.3\,GB at 128K).
+Without eviction, the per-step cost of Stage~2 alone grows with the context, because its \code{score} kernel reads the summaries of every chunk of the whole prompt (Table~\ref{tab:itl}): 7.04\,ms at 2K but 11.98\,ms at 128K, against 7.50\,ms for RocketKV in the same session.
+Stage~2 alone is still 1.83$\times$ faster than Full KV at 128K, since it reads only chunk summaries and the selected tokens rather than the full cache, but it keeps the full KV cache in memory (14.3\,GB at 128K).
 
 \paragraph{Summary.}
 The two stages are complementary.
 Stage~1 costs accuracy on multi-key retrieval but bounds the context Stage~2 has to search; Stage~2 bounds the attention cost of every step.
-Up to 64K, Stage~2 alone is the more accurate choice if memory allows; at 128K, only the combination is both accurate and fast.
+Up to 64K, Stage~2 alone is the more accurate choice if memory allows; at 128K, Stage~2 needs Stage~1 to stay accurate and fast.
 
 %==============================================================================
 \section{Related Work}
@@ -628,8 +621,11 @@ The KV-cache saving is logical only, because \code{llama.cpp} pre-allocates the 
 \paragraph{Integration.}
 Stage~2 requires three patches to a pinned \code{llama.cpp}. Upstreaming would require a stable interface for custom operators to access backend buffers and encoders.
 
-\paragraph{Fixed per-step overhead.}
-At our budget, Stage~2 costs $\sim$1.4\,ms per step regardless of the context, which is why Stage~1 alone is faster up to 128K. Below 32K, Full KV remains the fastest option.
+\paragraph{Stage~1 alone is a strong baseline on this device.}
+At $B = 1024$, Stage~1's eviction without Stage~2 is about 0.5\,ms per step faster than RocketKV at every length up to 128K (6.96 vs 7.51\,ms at 128K, Table~\ref{tab:itl}) and at least as accurate (LongBench 44.1 vs 43.6, RULER 72.4 vs 71.9 up to 32K and 56.3 vs 53.0 at 64K--128K; Tables~\ref{tab:longbench}, \ref{tab:ruler} and~\ref{tab:long}).
+The reason is Stage~2's fixed selection cost of $\sim$1.4\,ms per step: after eviction only $\sim$6K tokens remain (5643, 6250 and 6345 at 32K, 64K and 128K, following Equation~\ref{eq:capacity}), and attending to all of them costs less than selecting from them.
+Stage~2's benefit is that its attention cost does not depend on how many tokens are kept, which should pay off only when the retained set is much larger, for example with larger budgets or longer contexts than we test.
+Below 32K, Full KV is faster than RocketKV.
 
 %==============================================================================
 \section{Conclusion}
@@ -637,9 +633,14 @@ At our budget, Stage~2 costs $\sim$1.4\,ms per step regardless of the context, w
 %==============================================================================
 
 We implemented RocketKV in \code{llama.cpp} on Apple silicon with both stages on the GPU.
-\textbf{Speed:} at long contexts RocketKV is faster and the gap grows with the context, 1.39$\times$/1.27$\times$ (Stage~1/Stage~1+2) at 32K and 3.15$\times$/2.91$\times$ at 128K, with Stage~1+2 nearly constant at 7.1--7.5\,ms/token; this requires the Metal kernels, which are 33--115$\times$ faster than the CPU reference with identical outputs.
-\textbf{Cost:} 1.3 points on LongBench and 7.6 points on RULER, almost entirely from multi-key retrieval; a larger budget buys part of it back.
+
+\textbf{Speed:} at long contexts RocketKV is faster than Full KV and the gap grows with the context, 1.27$\times$ at 32K and 2.91$\times$ at 128K, with decode latency nearly constant at 7.1--7.5\,ms/token; this requires the Metal kernels, which are 33--115$\times$ faster than the CPU reference with identical outputs.
+
+\textbf{Cost:} 1.4 points on LongBench and 7.5 points on RULER, almost entirely from multi-key retrieval; a larger budget buys part of it back.
+
 \textbf{Ablation:} the loss is caused by Stage~1's eviction, as Stage~2 alone matches Full KV up to 64K; at 128K Stage~1 is still worth its cost, keeping Stage~2 accurate (49.8 vs 35.6) and decode time flat (7.50 vs 11.98\,ms/token).
+
+\textbf{Limitation:} at this budget, Stage~1 alone is slightly faster and as accurate, because Stage~2's per-step overhead outweighs what it saves on $\sim$6K retained tokens.
 
 \subsection*{Software and Data}
 Code, benchmark runners, raw results and figure scripts are in the RocketKV-cpp repository (Appendix~\ref{app:artifact}).
@@ -665,7 +666,7 @@ All design decisions, experimental results and claims were checked by the author
 The implementation consists of the adapter and CPU reference (\code{src/rocket.cpp}), the Metal host layer and kernels (\code{src/metal/}), and the \code{llama.cpp} patches (\code{patches/}), applied to \code{llama.cpp} commit \code{c3df4b7}.
 
 \paragraph{Runs.}
-The main benchmark (E0--E4 at 2K--32K) comes from one run at commit \code{b012527}; the 64K/128K and E5 experiments come from commits \code{d86d46b} and \code{9eab214}, which do not change E0--E4.
+The main benchmark (all configurations except Stage~2 only, at 2K--32K) comes from one run at commit \code{b012527}; the 64K/128K and Stage~2-only experiments come from commits \code{d86d46b} and \code{9eab214}, which do not change the other configurations.
 Samples 4--10 at 64K were added later with the same runner binaries (\code{ruler\_64k\_extra*}).
 Raw results are in \code{results/a106/bench/}; the figures are generated by the scripts in \code{report/figures/}.
 
@@ -680,14 +681,94 @@ Apple M5 Ultra with a 64-core GPU and 256\,GB unified memory, macOS 27.2.1, Llam
 \caption{RocketKV parameters used in all experiments.}
 \label{tab:params}
 \setlength{\tabcolsep}{3pt}
-\begin{tabular}{lp{5.6cm}}
+\begin{tabular}{lp{5.0cm}}
 \toprule
 Stage 1 & observation window $w = 32$, max-pool kernel 63; capacity $C$ from Equation~\ref{eq:capacity} \\
 Stage 2 & $k = B/2$; chunk size $s$ and dimensions $r$ from Equation~\ref{eq:hsaparams} \\
 $B = 1024$ & 32K: $C \approx 5.8$K, $s = 3$, $r = 68$; 128K: $C \approx 6.5$K \\
-E5 ($C = n$) & 32K: $s = 6$, $r = 24$; 128K: $s = 12$, $r = 12$ \\
+Stage 2 only & $C = n$; 32K: $s = 6$, $r = 24$; 128K: $s = 12$, $r = 12$ \\
 \bottomrule
 \end{tabular}
 \end{table}
+
+
+\onecolumn
+\section{Comparison with the PyTorch Implementation}
+\label{app:pytorch}
+
+This appendix compares our \code{llama.cpp} implementation of RocketKV with the original PyTorch implementation~\cite{behnam2025rocketkv} on the full LongBench dataset.
+It uses a different setup from the main paper: the PyTorch code runs on a single NVIDIA A100 GPU and our code on a MacBook with an M1 Pro GPU (16\,GB memory).
+We use \href{https://huggingface.co/RedHatAI/Llama-3.2-3B-Instruct-FP8}{\code{RedHatAI/Llama-3.2-3B-Instruct-FP8}} with an FP16 KV cache, because full-precision models of the same or larger size ran out of memory on the M1 Pro for contexts longer than 8K tokens.
+
+The Ampere architecture of the A100 does not support FP8 arithmetic, so the PyTorch runs use dequantized weights; we made no other change to the PyTorch code.
+For the \code{llama.cpp} runs on the M1 Pro, the Hugging Face safetensors weights were converted to Q8\_0 with the converter in the official \code{llama.cpp} repository.
+
+\subsection{Implementation Details and Performance Optimizations}
+
+In this implementation, hybrid sparse attention (HSA) is a new GGML tensor operation, \code{GGML\_OP\_HSA}, whose custom kernels are called through the public \code{llama.cpp} API.
+
+\paragraph{Performance optimizations.}
+We tried the following implementations before arriving at the final one.
+Each was evaluated on the same needle-in-a-haystack (NIAH) retrieval task from RULER, with a 7,612-token prompt, 64 generated tokens and a token budget of 1024.
+\begin{enumerate}
+\item \textbf{CPU parallelization with OpenMP.} Computing the approximate attention scores on the CPU in parallel was limited by the CPU's arithmetic throughput, and decode was slower than with the full KV cache (no HSA).
+\item \textbf{HSA as a graph of built-in GGML operations.}
+\item \textbf{A custom GGML tensor operation} (Figure~\ref{fig:final_optimized_kernels}).
+\end{enumerate}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.8\textwidth]{figures/hsa_llama_cpp_implementation.png}
+\caption{Overview of the alternative implementation evaluated on the M1 Pro. The GGML computation graph is built once per layer and then reused for every token generated during decode.}
+\label{fig:final_optimized_kernels}
+\end{figure}
+
+\subsection{Accuracy on LongBench}
+
+Table~\ref{tab:pytorch-longbench} compares the two implementations on all 16 LongBench tasks.
+At the full cache and at budget 1024, most scores agree within about 2 points.
+The largest gap is on PassageRetrieval-en, where our implementation degrades faster as the budget shrinks (76.0 vs 94.5 at budget 512, 43.5 vs 91.0 at budget 256).
+
+\begin{sidewaystable}
+\centering\small
+\caption{LongBench results of the PyTorch implementation of RocketKV~\cite{behnam2025rocketkv} (A100) and of our \code{llama.cpp} implementation (M1 Pro), per task and token budget. Both use observation window $w = 32$ and max-pool kernel size 63.}
+\label{tab:pytorch-longbench}
+\begin{tabular}{lllrrrrrrrr}
+\toprule
+Dataset & Metric & Samples & \multicolumn{2}{c}{Full KV} & \multicolumn{2}{c}{$B = 1024$} & \multicolumn{2}{c}{$B = 512$} & \multicolumn{2}{c}{$B = 256$} \\
+\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}\cmidrule(lr){10-11}
+ & & & PyTorch & Ours & PyTorch & Ours & PyTorch & Ours & PyTorch & Ours \\
+\midrule
+\multicolumn{11}{l}{\textit{Single-document QA}} \\
+NarrativeQA & F1 & 200 & 25.47 & 25.72 & 23.31 & 24.62 & 23.09 & 22.69 & 22.61 & 22.62 \\
+Qasper & F1 & 200 & 40.49 & 39.51 & 38.97 & 37.31 & 38.49 & 36.27 & 36.74 & 33.66 \\
+MultiFieldQA-en & F1 & 150 & 50.86 & 50.20 & 51.16 & 50.09 & 52.55 & 47.59 & 51.56 & 48.22 \\
+\multicolumn{11}{l}{\textit{Multi-document QA}} \\
+HotpotQA & F1 & 200 & 53.11 & 52.67 & 52.33 & 52.36 & 51.28 & 52.82 & 53.57 & 52.40 \\
+2WikiMultihopQA & F1 & 200 & 39.58 & 40.06 & 38.86 & 39.85 & 38.55 & 41.04 & 39.64 & 37.92 \\
+MuSiQue & F1 & 200 & 26.18 & 26.70 & 27.81 & 26.88 & 27.18 & 26.54 & 25.22 & 25.79 \\
+\multicolumn{11}{l}{\textit{Summarization}} \\
+GovReport & ROUGE-L & 200 & 33.51 & 33.77 & 30.88 & 31.60 & 28.74 & 29.29 & 25.56 & 26.17 \\
+QMSum & ROUGE-L & 200 & 24.77 & 24.66 & 24.35 & 23.27 & 23.80 & 22.05 & 23.03 & 21.04 \\
+MultiNews & ROUGE-L & 200 & 26.03 & 26.12 & 25.35 & 24.11 & 24.37 & 22.98 & 22.22 & 21.77 \\
+\multicolumn{11}{l}{\textit{Few-shot learning}} \\
+TREC & Accuracy & 200 & 70.50 & 71.00 & 69.50 & 69.50 & 69.50 & 68.50 & 66.50 & 65.00 \\
+TriviaQA & F1 & 200 & 88.78 & 89.03 & 88.78 & 89.03 & 89.03 & 89.03 & 89.63 & 87.99 \\
+SAMSum & ROUGE-L & 200 & 42.34 & 42.95 & 42.55 & 42.24 & 41.65 & 41.52 & 41.10 & 41.21 \\
+\multicolumn{11}{l}{\textit{Synthetic tasks}} \\
+PassageCount & Exact match & 200 & 3.00 & 3.00 & 4.50 & 3.00 & 4.50 & 3.00 & 2.50 & 3.00 \\
+PassageRetrieval-en & Exact match & 200 & 97.00 & 97.00 & 97.00 & 90.05 & 94.50 & 76.00 & 91.00 & 43.50 \\
+\multicolumn{11}{l}{\textit{Code completion}} \\
+LCC & Edit similarity & 500 & 52.36 & 53.79 & 55.14 & 54.64 & 54.54 & 55.57 & 54.58 & 54.77 \\
+RepoBench-P & Edit similarity & 500 & 53.69 & 56.01 & 57.97 & 56.51 & 56.92 & 54.98 & 56.34 & 53.84 \\
+\bottomrule
+\end{tabular}
+\end{sidewaystable}
+
+\subsection{Decode Latency Measurement}
+
+We measure decode latency by instrumenting the decode loop in \code{runner.cpp}.
+At the start and at the end of the decode loop, we record the time elapsed since inference started with \code{ggml\_time\_us}, in microseconds, and report the difference as the decode latency.
+We run four trials at each context length, discard the first as a warm-up, and report the mean of the other three.
 
 \end{document}
